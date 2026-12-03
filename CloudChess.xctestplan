@@ -19,7 +19,8 @@
       "selectedTests": [
         "CloudChessUITests/testSubscriptionPendingDoesNotUnlock()",
         "CloudChessUITests/testSubscriptionPurchaseRestoreAndRevocation()",
-        "CloudChessUITests/testThreePuzzlesThenPaywallAndResume()",
+        "CloudChessUITests/testDealPurchaseUsesHalfPriceIntroOffer()",
+        "CloudChessUITests/testHourlyLimitRunOutCardAndWaiting()",
         "CloudChessUITests/testSubscriptionLargeTextAndDismissal()",
         "CloudChessUITests/testScorePausesAwayAndResumesAdmittedPuzzle()"
       ],

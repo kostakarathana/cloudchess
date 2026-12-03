@@ -37,12 +37,9 @@ networks, puzzle bank and other resources are unchanged from that archive.
 Collection and other modes are paused; only "Mate in x" and "Improve position in
 x" puzzles are active.
 
-Versions 2.0 and later support free play with rewarded ads. They link Google's Mobile Ads
-SDK and User Messaging Platform through Swift Package Manager (versions pinned in
-`CloudChess.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`).
-Those are Google's own prebuilt components, downloaded from Google under Google's
-terms when you resolve packages; they are not part of this source release. Debug
-builds request only Google's sample ad unit. Run
+Versions 2.0–2.1 supported free play with rewarded ads through Google's Mobile Ads
+SDK. Version 2.2 removes ads and every third-party SDK: free play is 10 puzzles per
+rolling hour, and the app links only Apple frameworks plus the included sources. Run
 `python3 scripts/build_store_pages.py` after copying the resource directory to
 regenerate the matching offline notices from the current canonical source.
 

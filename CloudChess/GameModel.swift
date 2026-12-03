@@ -10,100 +10,86 @@ struct PositionState:Codable {
 
 @MainActor final class GameModel:ObservableObject {
     let subscription = SubscriptionStore.shared
-    let connectivity = Connectivity.shared
-    /// UI tests stay deterministic with the house ad; shipping builds use AdMob.
-    lazy var adService:RewardedAdService = usesGoogleAds ? GoogleRewardedAds.shared:NoFillAdService()
     @Published var showSubscription = false
-    /// The Premium card opened by the post-ad-break prompt (not by the player).
-    @Published private(set) var premiumPrompt = false
+    /// Why the Premium card is open (Settings, the hourly run-out, a won deal).
+    @Published private(set) var premiumReason = PremiumReason.opened
+    func openPremium() {premiumReason = .opened;showSubscription=true}
+    func showRunOut() {premiumReason = .runOut;showSubscription=true}
     func closeSubscription() {
-        if premiumPrompt {subscription.declinedUpsell()}
-        premiumPrompt=false;showSubscription=false
-        if subscription.unlimited {Task{await continueWithAccess()}}
+        let reason=premiumReason
+        premiumReason = .opened;showSubscription=false
+        if reason == .runOut {Task{await subscription.requestRefillReminder()}}
+        if reason == .dealWon {Task{await continueAfterDeal()}}
+        else if subscription.unlimited || !subscription.exhausted {Task{await continueWithAccess()}}
     }
     @Published private(set) var waitingForAccess = false
-    @Published private(set) var showAdBreak = false
-    @Published private(set) var showOffline = false
-    @Published private(set) var adOffer:AdAllowance.Offer?
-    @Published private(set) var houseAd:HouseAd?
-    struct HouseAd:Equatable,Identifiable {let id=UUID();let index:Int,count:Int}
-    private var houseAdContinuation:CheckedContinuation<Bool,Never>?
-    /// Free play relies on ads; it stops while offline. Subscribers keep the
-    /// fully offline game, and a puzzle already on the board may be finished.
-    private var offlineBlocked:Bool {!subscription.unlimited && !subscription.bypassAllowance && !connectivity.online}
+    private var accessTimer:Task<Void,Never>?
     private func blockAccess() {
         waitingForAccess=true;stopPreparation();pauseClock();isGenerating=false;phase="limited"
     }
+    /// Ten free puzzles per rolling hour. When they run out the Premium card
+    /// invites the player; closing it waits for the next free puzzle, which
+    /// then starts by itself (and a notification follows once eight are back).
     private func accessForNextPuzzle() async -> Bool {
         await subscription.start()
-        if offlineBlocked {blockAccess();showAdBreak=false;showOffline=true;return false}
-        showOffline=false
-        guard subscription.storageReady else {blockAccess();showSubscription=true;return false}
-        // Start the ad SDK (after the launch consent/ATT flow) well before the first break.
-        if usesGoogleAds,!subscription.unlimited,subscription.allowance.delivered>=5 {GoogleRewardedAds.shared.prepare()}
-        if subscription.needsAdBreak {
-            blockAccess()
-            let recent=coach.attempts.suffix(5).map{$0.seconds+4}
-            adOffer=(try? await subscription.prepareOffer(recent:recent)) ?? AdAllowance.offer(recent:recent)
-            showAdBreak=true;return false
+        guard subscription.storageReady else {blockAccess();openPremium();return false}
+        if subscription.exhausted {
+            blockAccess();premiumReason = .runOut;showSubscription=true
+            subscription.refreshRefillReminder();scheduleAccessRetry()
+            return false
         }
-        waitingForAccess=false;showAdBreak=false;return true
+        accessTimer?.cancel();accessTimer=nil
+        waitingForAccess=false;return true
     }
-    /// Google's consent messages and Apple's tracking prompt appear at launch,
-    /// before any ad SDK runs or ad data is collected; subscribers skip them.
-    func requestAdConsent() async {
-        guard usesGoogleAds else { return }
-        await subscription.start()
-        guard !subscription.unlimited else { return }
-        await GoogleRewardedAds.shared.gatherConsent()
+    private func scheduleAccessRetry() {
+        accessTimer?.cancel()
+        guard let next=subscription.nextAvailable else{return}
+        accessTimer=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(max(0.5,next.timeIntervalSince(SubscriptionStore.shared.now)+0.5)))} catch {return}
+            guard let self,self.waitingForAccess,!self.showSubscription,self.foreground else{return}
+            // Generation must not run inside this cancellable timer task.
+            self.accessTimer=nil
+            Task {await self.continueWithAccess()}
+        }
+    }
+    /// Back in the foreground while waiting: continue if a free puzzle is
+    /// back, otherwise keep waiting quietly (no card is re-shown).
+    private func resumeWaiting() {
+        guard waitingForAccess,!showSubscription else{return}
+        if subscription.exhausted {scheduleAccessRetry()} else {Task{await continueWithAccess()}}
     }
     func continueWithAccess() async {
         guard !busy else { return }
-        guard waitingForAccess else { if !premiumPrompt {showSubscription=false};return }
+        guard waitingForAccess else { if premiumReason == .opened {showSubscription=false};return }
         guard await accessForNextPuzzle() else { return }
-        if !premiumPrompt {showSubscription=false};isGenerating=true;generationStep=0;generationStartedAt=ProcessInfo.processInfo.systemUptime;await start()
+        showSubscription=false;premiumReason = .opened
+        isGenerating=true;generationStep=0;generationStartedAt=ProcessInfo.processInfo.systemUptime;await start()
     }
-    /// One rewarded ad (short) or a disclosed bundle (long). Closing a network
-    /// ad early forfeits the batch; a no-fill while online shows the Premium
-    /// house ad and still grants it, so free play never dead-ends.
-    func watchAdBreak(_ kind:AdAllowance.Break) async {
-        guard showAdBreak,!busy else{return}
-        showAdBreak=false;busy=true
-        let count=kind == .short ? 1:AdAllowance.longAds
-        for index in 0..<count {
-            if offlineBlocked {busy=false;showOffline=true;return}
-            switch await adService.show() {
-            case .rewarded: continue
-            case .dismissed: busy=false;showAdBreak=true;return
-            case .noFill:
-                guard await presentHouseAd(index:index,count:count) else {busy=false;showAdBreak=true;return}
-            }
-        }
-        do {try await subscription.grant(kind)} catch {busy=false;showAdBreak=true;return}
-        busy=false
-        // Every 2–4 completed breaks (at most hourly), offer Premium and its free
-        // trials over the next puzzle while it loads.
-        if subscription.noteAdBreakForUpsell(online:connectivity.online) {premiumPrompt=true;showSubscription=true}
-        await continueWithAccess()
+    // MARK: Deal puzzles
+    @Published private(set) var showDealIntro=false
+    /// The live session is a free player's harder deal puzzle.
+    var dealPuzzle:Bool {coach.session?.deal==true}
+    /// Called once for each newly delivered puzzle: schedules the next deal
+    /// puzzle (every 10–15) for free players who could redeem it.
+    private func noteDelivery() {
+        coach.noteDelivered(free:!subscription.unlimited,offerAvailable:subscription.dealOfferAvailable)
     }
-    private func presentHouseAd(index:Int,count:Int) async -> Bool {
-        await withCheckedContinuation { continuation in
-            houseAdContinuation=continuation;houseAd=HouseAd(index:index,count:count)
-        }
-    }
-    func finishHouseAd(completed:Bool=true) {
-        houseAd=nil;let waiting=houseAdContinuation;houseAdContinuation=nil;waiting?.resume(returning:completed)
-    }
-    var houseAdSeconds:Double {
+    /// A pending deal selection is dropped if the player subscribed meanwhile
+    /// or the offer can no longer be redeemed.
+    private func validateDealSelection() {
         #if DEBUG
-        if testing,ProcessInfo.processInfo.arguments.contains("--fast-ads") {return 1}
+        if testing,ProcessInfo.processInfo.arguments.contains("--deal-now"),coach.total==0,coach.session==nil {coach.dealPending=true}
         #endif
-        return 5
+        if coach.dealPending==true,subscription.unlimited || !subscription.dealOfferAvailable {coach.dealPending=nil}
     }
-    /// Connectivity or subscription changes can lift an offline block by themselves.
-    func accessConditionsChanged() async {
-        guard waitingForAccess,showOffline,!offlineBlocked else{return}
-        showOffline=false;await continueWithAccess()
+    func beginDealPuzzle() {
+        showDealIntro=false;coach.session?.dealIntroduced=true;checkpoint();resumeClock();presentSidePulse()
+    }
+    /// After the won deal's card: continue to the next puzzle.
+    func continueAfterDeal() async {
+        guard phase=="dealWon",!busy else{return}
+        busy=true;defer{busy=false}
+        do {try await cloudJourney()} catch {handle(error)}
     }
     private func admitCurrentPuzzle() async throws {
         guard let session=coach.session,session.requiresAdmission==true else { return }
@@ -295,6 +281,9 @@ struct PositionState:Codable {
         let ability:Double
         let created:Date
         var assessment:EngineAssessment?=nil
+        /// Prepared against a pending deal selection (dealTarget), so it may
+        /// only be handed off for a deal turn, and vice versa.
+        var deal=false
     }
     private var preparedPuzzles:[ChallengeKind:PreparedPuzzle]=[:]
     @Published private(set) var preparedUsed=0
@@ -503,7 +492,8 @@ struct PositionState:Codable {
                         }
                         guard !Task.isCancelled,self.preparationToken==token,epoch==CCBackgroundEpoch() else{break}
                         guard forecast.allowsNextPuzzle(result.puzzle) else{continue}
-                        self.preparedPuzzles[kind]=result;self.preparedReady=self.preparedPuzzles.count
+                        var stored=result;stored.deal=selectionSnapshot.dealPending==true
+                        self.preparedPuzzles[kind]=stored;self.preparedReady=self.preparedPuzzles.count
                         if kind == .opening {
                             let candidate=result.puzzle
                             let (position,best)=try await ChallengeEngine.evaluate(initial:candidate.fen,multipv:3)
@@ -536,6 +526,8 @@ struct PositionState:Codable {
     }
     private func takePrepared(_ kind:ChallengeKind,parents:[TrainingPuzzle]=[])->PreparedPuzzle? {
         guard var ready=preparedPuzzles.removeValue(forKey:kind) else{return nil}
+        // A deal turn never takes an ordinary-difficulty preparation (or the reverse).
+        guard ready.deal == (coach.dealPending==true) else{return nil}
         #if DEBUG
         #endif
         guard let validated=PreparedChallengeGate.revalidate(ready.puzzle,ability:ready.ability,age:Date().timeIntervalSince(ready.created),coach:coach,excluded:excludedPuzzleID,instruction:requiredInstructionType,parent:parents.first{$0.id==ready.parentID}) else{return nil}
@@ -566,6 +558,11 @@ struct PositionState:Codable {
     var liveScore:Double {
         coach.currentScore
     }
+    /// The HUD shows the current puzzle's Elo (its challenge-v2 rating). The
+    /// hidden score still drives progression, so solving raises the next Elo.
+    var displayedElo:Int? {(coach.session?.puzzle.rating).map{Int($0.rounded())}}
+    /// The highest puzzle Elo ever solved (the crown).
+    var bestElo:Int? {coach.scoring?.bestRating.map{Int($0.rounded())}}
     @Published var sound:Bool {didSet{UserDefaults.standard.set(sound,forKey:"cloudchess.sound")}}
     @Published var motion:Bool {didSet{UserDefaults.standard.set(motion,forKey:"cloudchess.motion")}}
     // Synchronous so both renderers hold the new amount before SwiftUI's one-shot
@@ -576,11 +573,8 @@ struct PositionState:Codable {
     private let styleDefaults:UserDefaults,store:PuzzleCoachStore
     #if DEBUG
     private let testing=ProcessInfo.processInfo.arguments.contains("--uitesting")
-    /// `--real-ads` runs the actual Google SDK (with Google's sample unit) under UI tests.
-    private let usesGoogleAds = !ProcessInfo.processInfo.arguments.contains("--uitesting") || ProcessInfo.processInfo.arguments.contains("--real-ads")
     #else
     private let testing=false
-    private let usesGoogleAds=true
     #endif
     private var bank:[TrainingPuzzle]=[]
     private var guide:[String:Any]=[:]
@@ -609,8 +603,8 @@ struct PositionState:Codable {
     var remaining:Int {coach.session?.recorded==true ? 0:max(0,(puzzle?.solverMoves ?? 1)-(state.moves.count+1)/2)}
     var diagnostic:String {
         "generationWorkMs:\(generationWorkMilliseconds),generationFullMs:\(generationFullMilliseconds),errorDetail:\((error ?? "").replacingOccurrences(of:",",with:";").replacingOccurrences(of:"\n",with:" ")),searchExecuted:\(NativeChess.searchMetrics["executed"] ?? 0),searchJoined:\(NativeChess.searchMetrics["joined"] ?? 0),searchPreserved:\(NativeChess.searchMetrics["preserved"] ?? 0),lastJourneyMs:\(Int(lastJourneyDuration*1000)),journeyFallbacks:\(journeyFallbacks),hintMarks:\(world.marks.childNodes.count),hintPulse:\(world.pulsingPiece ? 1:0),undoTipEvents:\(coach.undoTips?.events ?? 0),undoTipsShown:\(coach.undoTips?.shown ?? 0),undoTip:\(undoTip == nil ? 0:1),boardMatches:\(world.symbols==CloudScene.decode(state.fen).filter{dimensions.position($0.key) != nil} ? 1:0),journey:\(journeyActive ? 1:0),journeyFallback:\(journeyFallback ? 1:0),replay:\(replayActive ? 1:0),replayIndex:\(replayIndex),replayCount:\(replayCount),hintStage:\(coach.session?.hintStage ?? 0),hintDiscounts:\(coach.session?.hintDiscounts ?? 0),moveGrade:\(world.moveQuality.lastQuality),gradeEvents:\(world.moveQuality.events),gradeSquare:\(world.moveQuality.square),judgmentAnswer:\(puzzle?.judgment?.verdict.rawValue ?? ""),blunderPly:\(coach.session?.blunderPly ?? -1),blunderProgress:\(blunderProgress),challengeLevel:\(Int(coach.challengeLevel(challengeKind))),opponent:\(Int(coach.session?.opponentElo ?? 0)),modeAbility:\(Int(coach.modeAbility(challengeKind))),targetRating:\(Int(coach.targetRating(for:challengeKind))),scoreEvents:\(scoreFeedbackID),scoreDirection:\(scoreDirection),mistakeFeedback:\(mistakeFeedbackCount),outcomeHaptics:\(outcomeHapticCount),evaluating:\(evaluationActivity == nil ? 0:1),cooldowns:\(coach.activeCooldowns().count),retired:\(coach.retiredPuzzleKeys?.count ?? 0),offTrack:\(coach.session?.offTrack ?? -1),movesUsed:\(movesUsed),material:\(materialBalance),startMaterial:\(startingMaterial)," +
-        "freeRemaining:\(subscription.allowance.credits),adBreak:\(showAdBreak ? 1:0),offline:\(showOffline ? 1:0),houseAd:\(houseAd == nil ? 0:1),googleAd:\(GoogleRewardedAds.shared.status),tracking:\(GoogleRewardedAds.shared.tracking),adOffer:\(adOffer.map{"\($0.short)|\($0.long)"} ?? ""),unlimited:\(subscription.unlimited ? 1:0),hearts:\(coach.remainingHearts),best:\(Int(coach.scoring?.best ?? 0)),generating:\(isGenerating ? 1:0),generationStep:\(generationStep),contents:\(collection.pending?.shards.count ?? 0),undos:\(coach.session?.undoCount ?? 0),reward:\(Int(puzzleReward))," +
-        "lastTurnMs:\(lastTurnMilliseconds),preparedReplyUsed:\(preparedReplyUsed),preparedReplies:\(preparedReplies.count),preparedMoves:\(preparedMoves),preparedMoveUsed:\(preparedMoveUsed),preparedReady:\(preparedReady),preparedUsed:\(preparedUsed),pendingMove:\(pendingMove ?? ""),visibleSquares:\(world.symbols.keys.sorted().joined(separator:"|")),rewardPicks:\(collection.pending?.choices.count ?? 0),rewardChosen:\((collection.pending?.choices ?? []).map(String.init).joined(separator:"|")),rewardOwned:\(collection.quantities.values.reduce(0,+)),profileSaved:\(UserDefaults(suiteName:"com.maroon.CloudChess.profile-tests")!.object(forKey:"cloudchess.profileLink")==nil ? 0:1),profileFile:\(FileManager.default.fileExists(atPath:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("CloudChess/profiles.sqlite3").path) ? 1:0),night:\(night ? 1:0),sidePulse:\(world.sidePulses),sidePulsing:\(world.sidePulsing ? 1:0),failureCard:\(showFailure ? 1:0),guided:\(guidedSolve ? 1:0),arrow:\(world.guideArrow ?? ""),noWin:\(showNoWin ? 1:0),premiumPrompt:\(premiumPrompt ? 1:0),upsellShown:\(subscription.upsell.shown),defense:\(Int(((coach.session.map{defenseStrength($0)} ?? 1)*100).rounded())),defenseStyle:\(lastDefenseStyle),motion:\(motion ? 1:0),boardTheme:\(collection.selectedBoard),pieceTheme:\(collection.selectedPieces),ownedBoards:\(collection.masks.count),collectionSolved:\(collection.successes),rewardBoard:\(collection.pending == nil ? 0:1),winning:\((guide["winning"] as? [String] ?? []).joined(separator:"|")),instructionType:\(instructionType),revealed:\(boardRevealed ? 1:0),kind:\(challengeKind.rawValue),cp:\(Int(coach.session?.evaluation ?? 0)),score:\(Int(liveScore)),selected:\(selected ?? ""),moves:\(state.moves.count),error:\(error == nil ? 0:1),itemRating:\(Int(puzzle?.rating ?? 0)),difficulty:\(puzzle?.difficultyVersion ?? "legacy"),side:\(solverWhite ? "white":"black"),phase:\(phase),ready:\(!busy && phase=="playing" && guideTask==nil ? 1:0),completed:\(coach.total),mistakes:\(coach.session?.mistakes ?? 0),hints:\(coach.session?.hints ?? 0),rating:\(Int(coach.ability.mean)),id:\(puzzle?.id ?? ""),next:\((guide["line"] as? [String])?.first ?? ""),legal:\(state.legal.joined(separator:"|")),confetti:\(world.celebration.count),bursts:\(world.celebration.bursts)"
+        "freeRemaining:\(subscription.remaining),nextFree:\(Int(subscription.nextAvailable?.timeIntervalSince1970 ?? 0)),refillAt:\(Int(subscription.refillScheduled?.timeIntervalSince1970 ?? 0)),waiting:\(waitingForAccess ? 1:0),premium:\(showSubscription ? premiumReason.rawValue:""),deal:\(dealPuzzle ? 1:0),dealPending:\(coach.dealPending==true ? 1:0),dealCount:\(coach.dealSchedule?.count ?? 0),dealDue:\(coach.dealSchedule?.due ?? 0),dealIntro:\(showDealIntro ? 1:0),dealWon:\(subscription.dealActive ? 1:0),elo:\(displayedElo ?? 0),bestElo:\(bestElo ?? 0),unlimited:\(subscription.unlimited ? 1:0),hearts:\(coach.remainingHearts),best:\(Int(coach.scoring?.best ?? 0)),generating:\(isGenerating ? 1:0),generationStep:\(generationStep),contents:\(collection.pending?.shards.count ?? 0),undos:\(coach.session?.undoCount ?? 0),reward:\(Int(puzzleReward))," +
+        "lastTurnMs:\(lastTurnMilliseconds),preparedReplyUsed:\(preparedReplyUsed),preparedReplies:\(preparedReplies.count),preparedMoves:\(preparedMoves),preparedMoveUsed:\(preparedMoveUsed),preparedReady:\(preparedReady),preparedUsed:\(preparedUsed),pendingMove:\(pendingMove ?? ""),visibleSquares:\(world.symbols.keys.sorted().joined(separator:"|")),rewardPicks:\(collection.pending?.choices.count ?? 0),rewardChosen:\((collection.pending?.choices ?? []).map(String.init).joined(separator:"|")),rewardOwned:\(collection.quantities.values.reduce(0,+)),profileSaved:\(UserDefaults(suiteName:"com.maroon.CloudChess.profile-tests")!.object(forKey:"cloudchess.profileLink")==nil ? 0:1),profileFile:\(FileManager.default.fileExists(atPath:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("CloudChess/profiles.sqlite3").path) ? 1:0),night:\(night ? 1:0),sidePulse:\(world.sidePulses),sidePulsing:\(world.sidePulsing ? 1:0),failureCard:\(showFailure ? 1:0),guided:\(guidedSolve ? 1:0),arrow:\(world.guideArrow ?? ""),noWin:\(showNoWin ? 1:0),defense:\(Int(((coach.session.map{defenseStrength($0)} ?? 1)*100).rounded())),defenseStyle:\(lastDefenseStyle),motion:\(motion ? 1:0),boardTheme:\(collection.selectedBoard),pieceTheme:\(collection.selectedPieces),ownedBoards:\(collection.masks.count),collectionSolved:\(collection.successes),rewardBoard:\(collection.pending == nil ? 0:1),winning:\((guide["winning"] as? [String] ?? []).joined(separator:"|")),instructionType:\(instructionType),revealed:\(boardRevealed ? 1:0),kind:\(challengeKind.rawValue),cp:\(Int(coach.session?.evaluation ?? 0)),score:\(Int(liveScore)),selected:\(selected ?? ""),moves:\(state.moves.count),error:\(error == nil ? 0:1),itemRating:\(Int(puzzle?.rating ?? 0)),difficulty:\(puzzle?.difficultyVersion ?? "legacy"),side:\(solverWhite ? "white":"black"),phase:\(phase),ready:\(!busy && phase=="playing" && guideTask==nil ? 1:0),completed:\(coach.total),mistakes:\(coach.session?.mistakes ?? 0),hints:\(coach.session?.hints ?? 0),rating:\(Int(coach.ability.mean)),id:\(puzzle?.id ?? ""),next:\((guide["line"] as? [String])?.first ?? ""),legal:\(state.legal.joined(separator:"|")),confetti:\(world.celebration.count),bursts:\(world.celebration.bursts)"
     }
     init() {
         NativeChess.setGameplayActive(true)
@@ -626,6 +620,9 @@ struct PositionState:Codable {
         coach.scoring?.best=max(coach.scoring?.best ?? 0,coach.scoring?.total ?? 0)
         #if DEBUG
         if testing,!ProcessInfo.processInfo.arguments.contains("--preserve-coach"),let arg=ProcessInfo.processInfo.arguments.first(where:{$0.hasPrefix("--score=")}),let value=Double(arg.dropFirst(8)) {coach.scoring=ChallengeScore(total:max(0,value),best:max(0,value))}
+        if testing,!ProcessInfo.processInfo.arguments.contains("--preserve-coach"),let arg=ProcessInfo.processInfo.arguments.first(where:{$0.hasPrefix("--best-elo=")}),let value=Double(arg.dropFirst(11)) {
+            if coach.scoring==nil {coach.scoring=ChallengeScore()};coach.scoring?.bestRating=value
+        }
         if testing,ProcessInfo.processInfo.arguments.contains("--collection-fixture") {var value=CollectionProgress();value.masks=["board-1":255,"board-3":3,"pieces-2":63];coach.collection=value}
         if testing,let arg=ProcessInfo.processInfo.arguments.first(where:{$0.hasPrefix("--collection-audit=")}),let theme=Int(arg.dropFirst(19)),CollectionTheme.find(theme) != nil {
             var value=CollectionProgress();value.masks=["board-\(theme)":255,"pieces-\(theme)":63];value.selectedBoard=theme;value.selectedPieces=theme;coach.collection=value
@@ -693,12 +690,11 @@ struct PositionState:Codable {
         }
         objectWillChange.send()
         pauseClock();foreground=active;NativeChess.setGameplayActive(active && !overlay);checkpoint();resumeClock()
-        if active {Task{await refreshConnectedProfile()};presentSidePulse()}
+        if active {Task{await refreshConnectedProfile()};presentSidePulse();resumeWaiting()}
     }
     func didEnterBackground() {
-        // An unfinished house ad grants nothing; the break is offered again.
-        if houseAd != nil {finishHouseAd(completed:false)}
         stopPreparation()
+        subscription.refreshRefillReminder()
         objectWillChange.send();pauseClock();foreground=false;NativeChess.setGameplayActive(false)
         // Returning resumes the same board directly; there is no return card.
         if puzzle != nil {world.onCancelDrag?();world.cancelSidePulse()}
@@ -801,7 +797,6 @@ struct PositionState:Codable {
                 coach.session?.puzzle=measured;try await save()
             }
             if let s=coach.session,!s.recorded {
-                if offlineBlocked {blockAccess();showOffline=true;return}
                 try await admitCurrentPuzzle()
                 let response=try await NativeChess.call(s.puzzle.request(moves:s.moves))
                 await prepareScene(response);apply(response);connected=true;error=nil
@@ -850,6 +845,7 @@ struct PositionState:Codable {
         #endif
         personalDrillsAvailable=false
         coach.challengeMode = .tactics
+        validateDealSelection()
 
         let snapshot=coach,catalog=bank.filter {p in
             p.id != excludedPuzzleID && (requiredInstructionType==nil || (requiredInstructionType=="mate" ? p.mate>0:p.mate==0))
@@ -891,7 +887,7 @@ struct PositionState:Codable {
         candidates=allowed.isEmpty ? candidates.filter{$0.repeatKeys.isDisjoint(with:coach.recencyPuzzleKeys) && matchesRequest($0)}:allowed
         if let ready=takePrepared(.tactics,parents:candidates),let proof=ready.proof {
             var p=ready.puzzle;p.tags=proof["tags"] as? [String] ?? p.tags;p.line=proof["line"] as? [String] ?? p.line;p.nodes=proof["nodes"] as? Int ?? p.nodes
-            coach.begin(p);try await save();guide=proof;await prepareScene(proof);apply(proof);connected=true;error=nil
+            coach.begin(p);noteDelivery();try await save();guide=proof;await prepareScene(proof);apply(proof);connected=true;error=nil
             await generationProgress(9);try await finishGeneration();phase="playing";introduce();revealSide(delay:enterBoard());return
         }
         var lastError:Error=failure("No certified puzzle available")
@@ -929,7 +925,7 @@ struct PositionState:Codable {
                 generated.tags=certified["tags"] as? [String] ?? p.tags
                 generated.line=certified["line"] as? [String] ?? p.line
                 generated.nodes=certified["nodes"] as? Int ?? p.nodes
-                delivering=true;coach.begin(generated);try await save();guide=certified;await prepareScene(certified);apply(certified);connected=true;error=nil
+                delivering=true;coach.begin(generated);noteDelivery();try await save();guide=certified;await prepareScene(certified);apply(certified);connected=true;error=nil
                 await generationProgress(9);try await finishGeneration()
                 phase="playing";introduce();revealSide(delay:enterBoard());return
             } catch {if delivering {throw error};lastError=error}
@@ -1080,6 +1076,9 @@ struct PositionState:Codable {
         let newlyFinished=coach.finish()
         try await save()
         if newlyFinished {scoreChanged(from:previousScore)}
+        // A solved deal puzzle unlocks the half-price first year (kept a week).
+        let wonDeal=coach.session.map{$0.deal==true && $0.succeeded==true} ?? false
+        if wonDeal,let id=coach.session?.id {subscription.winDeal(session:id)}
         // Use the celebration window with the UPDATED coach. Fast solvers still
         // give the next puzzle useful preparation time between boards.
         schedulePreparation(nextOnly:true)
@@ -1093,6 +1092,9 @@ struct PositionState:Codable {
         #if DEBUG
         if testing,ProcessInfo.processInfo.arguments.contains("--hold-completion") {phase="won";return}
         #endif
+        if wonDeal,subscription.dealActive,foreground {
+            stopPreparation();phase="dealWon";premiumReason = .dealWon;showSubscription=true;return
+        }
         try await cloudJourney()
     }
     private func canPickUp(_ square:String)->Bool {
@@ -1236,7 +1238,7 @@ struct PositionState:Codable {
     /// At every reveal the solver's pieces briefly pulse; deferred while the
     /// first-time instruction card is open (or the app is away) and fired once.
     private func presentSidePulse(delay:Double=0) {
-        guard sidePulsePending,foreground,!showInfo,!replayActive,!overlay,boardRevealed,phase=="playing",puzzle != nil else{return}
+        guard sidePulsePending,foreground,!showInfo,!showDealIntro,!replayActive,!overlay,boardRevealed,phase=="playing",puzzle != nil else{return}
         sidePulsePending=false
         world.pulseSide(white:solverWhite,delay:delay)
         if UIAccessibility.isVoiceOverRunning {UIAccessibility.post(notification:.announcement,argument:"Playing as "+CollectionArt.pieceColorName(white:solverWhite,theme:displayedPieces))}
@@ -1325,7 +1327,13 @@ struct PositionState:Codable {
             pauseClock();firstTypeIntroduction=true
             boardRevealed=true;showInfo=true;world.settleForInstructions()
         } else {boardRevealed=true}
+        introduceDeal()
         checkpoint()
+    }
+    /// The deal card follows any first-time instructions, once per deal puzzle.
+    private func introduceDeal() {
+        guard dealPuzzle,coach.session?.dealIntroduced != true,coach.session?.recorded==false,!showInfo else{return}
+        pauseClock();world.settleForInstructions();showDealIntro=true
     }
     func requestInstructions() {
         guard !busy,puzzle != nil else{return}
@@ -1335,6 +1343,7 @@ struct PositionState:Codable {
         guard !busy else{return}
         coach.introductions=(coach.introductions ?? []).union(["type-v3:"+instructionType])
         showInfo=false;checkpoint();boardRevealed=true;resumeClock()
+        introduceDeal()
         presentSidePulse()
     }
     private func replaceCurrentPuzzle(instructionType:String?=nil) async {

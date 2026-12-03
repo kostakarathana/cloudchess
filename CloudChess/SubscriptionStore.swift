@@ -1,64 +1,82 @@
 import SwiftUI
 import StoreKit
 import Security
-import Network
-import GoogleMobileAds
-import AppTrackingTransparency
-import UserMessagingPlatform
+import UserNotifications
+
+/// Why the Premium card is open: from Settings, because the hourly free
+/// puzzles ran out, or right after a solved deal puzzle.
+enum PremiumReason: String { case opened, runOut, dealWon }
 
 @MainActor final class SubscriptionStore: ObservableObject {
     static let shared = SubscriptionStore()
     static let monthlyID = "com.maroon.CloudChess.unlimited.monthly"
     static let annualID = "com.maroon.CloudChess.unlimited.annual"
-    static let productIDs: Set<String> = [monthlyID, annualID]
+    /// Puzzle-deal plans: same subscription group, same prices, with a 50%-off
+    /// first-year introductory offer. Offered only after a solved deal puzzle.
+    static let dealMonthlyID = "com.maroon.CloudChess.deal.monthly"
+    static let dealAnnualID = "com.maroon.CloudChess.deal.annual"
+    static let productIDs: Set<String> = [monthlyID, annualID, dealMonthlyID, dealAnnualID]
+    static let yearlyIDs: Set<String> = [annualID, dealAnnualID]
+    static let refillNotification = "cloudchess.refill"
     @Published private(set) var products: [String: Product] = [:]
     @Published private(set) var unlimited = false
     @Published private(set) var checking = true
     @Published private(set) var purchasing = false
     @Published private(set) var loadingProduct = false
     @Published private(set) var message: String?
-    /// Apple decides intro-offer eligibility per subscription group.
+    /// Apple decides intro-offer eligibility per subscription group: the free
+    /// trials and the deal's first-year discount share it.
     @Published private(set) var trialEligible = true
-    @Published private(set) var allowance = AdAllowance()
+    @Published private(set) var allowance = HourlyAllowance()
     @Published private(set) var storageReady = false
+    /// A solved deal puzzle's claimable 50%-off offer.
+    @Published private(set) var deal: PuzzleDeal?
+    /// Diagnostic: when the "8 more puzzles" notification is scheduled.
+    @Published private(set) var refillScheduled: Date?
     /// The active plan's next renewal (or its end, once canceled) for the Premium card.
     struct Renewal: Equatable { var yearly: Bool; var date: Date; var renews: Bool; var trial: Bool }
     @Published private(set) var renewal: Renewal?
-    @Published private(set) var upsell = PremiumUpsell()
-    private var upsellDefaults: UserDefaults { testDefaults ?? .standard }
+    private var defaults: UserDefaults { testDefaults ?? .standard }
     private var updates: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
     private var startup: Task<Void, Never>?
     private var entitlementRevision = 0
     private let clockDate = Date()
     private let clockUptime = ProcessInfo.processInfo.systemUptime
-    private let service = "com.maroon.CloudChess.ad-allowance.v1"
+    private let service = "com.maroon.CloudChess.hourly-allowance.v1"
     private var testDefaults: UserDefaults?
     private(set) var bypassAllowance = false
+    /// UI tests never raise the system notification prompt unless asked to.
+    private var notificationsEnabled = true
 
     private init() {
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--uitesting") {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--uitesting") {
             testDefaults = UserDefaults(suiteName: "com.maroon.CloudChess.subscription-tests")
-            bypassAllowance = !ProcessInfo.processInfo.arguments.contains("--monetization-testing")
-            if !ProcessInfo.processInfo.arguments.contains("--preserve-allowance") { testDefaults?.removeObject(forKey: service) }
+            bypassAllowance = !arguments.contains("--monetization-testing")
+            notificationsEnabled = arguments.contains("--notification-testing")
+            if !arguments.contains("--preserve-allowance") {
+                for key in [service, "cloudchess.puzzleDeal", "cloudchess.refillArmed"] { testDefaults?.removeObject(forKey: key) }
+            }
         }
         #endif
         do {
-            if let data = try readLedger() { allowance = try JSONDecoder().decode(AdAllowance.self, from: data) }
+            if let data = try readLedger() { allowance = try JSONDecoder().decode(HourlyAllowance.self, from: data) }
             storageReady = true
         } catch { message = "Your free puzzles couldn’t be loaded. Please try again." }
-        if let data = upsellDefaults.data(forKey: "cloudchess.premiumUpsell"), let saved = try? JSONDecoder().decode(PremiumUpsell.self, from: data) { upsell = saved }
+        if let data = defaults.data(forKey: "cloudchess.puzzleDeal"), let saved = try? JSONDecoder().decode(PuzzleDeal.self, from: data) { deal = saved }
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--uitesting"), !ProcessInfo.processInfo.arguments.contains("--preserve-allowance") {
-            upsellDefaults.removeObject(forKey: "cloudchess.premiumUpsell"); upsell = PremiumUpsell()
-        }
-        if ProcessInfo.processInfo.arguments.contains("--ad-break-due"), testDefaults != nil {
-            // An introduction already played long ago, with no puzzles left.
-            let past = now.addingTimeInterval(-7200)
-            allowance = AdAllowance()
-            for n in 0..<AdAllowance.introPuzzles { allowance.admit(session: "fixture-\(n)", unlimited: false, at: past) }
-            try? persist(allowance)
+        if testDefaults != nil {
+            // --allowance-used=N: N puzzles already played this hour (aged by
+            // --allowance-age=<seconds>, so a refill can be minutes away).
+            let age = arguments.first(where: { $0.hasPrefix("--allowance-age=") }).flatMap { Double($0.dropFirst(16)) } ?? 0
+            if let used = arguments.first(where: { $0.hasPrefix("--allowance-used=") }).flatMap({ Int($0.dropFirst(17)) }) {
+                allowance = HourlyAllowance()
+                for n in 0..<min(used, HourlyAllowance.limit) { allowance.admit(session: "fixture-\(n)", unlimited: false, at: now.addingTimeInterval(-age + Double(n))) }
+                try? persist(allowance)
+            }
+            if arguments.contains("--deal-won") { deal = PuzzleDeal(won: now, session: "fixture"); saveDeal() }
         }
         #endif
         updates = Task { [weak self] in
@@ -75,6 +93,11 @@ import UserMessagingPlatform
     var now: Date { max(Date(), clockDate.addingTimeInterval(max(0, ProcessInfo.processInfo.systemUptime-clockUptime))) }
     var monthly: Product? { products[Self.monthlyID] }
     var annual: Product? { products[Self.annualID] }
+    var remaining: Int { allowance.remaining(at: now) }
+    var nextAvailable: Date? { allowance.nextAvailable(at: now) }
+    /// Free puzzles are used up for this hour (Premium and UI tests never are).
+    var exhausted: Bool { !bypassAllowance && !unlimited && allowance.remaining(at: now) == 0 }
+    var canStartPuzzle: Bool { !checking && storageReady && !exhausted }
     /// Rounded down so the yearly plan is never advertised as cheaper than it is.
     var annualSavingsPercent: Int? {
         guard let monthly, let annual else { return nil }
@@ -84,36 +107,69 @@ import UserMessagingPlatform
         guard trialEligible, let offer = product?.subscription?.introductoryOffer, offer.paymentMode == .freeTrial else { return nil }
         return offer.period
     }
+    private var preview: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("--premium-preview")
+        #else
+        return false
+        #endif
+    }
+    /// The won deal, while it can still be claimed by a free player.
+    var dealActive: Bool { !unlimited && (deal?.active(at: now) ?? false) }
+    /// Deal puzzles are scheduled only when solving one could actually be
+    /// redeemed: a free, intro-eligible player, deal plans on sale, none pending.
+    var dealOfferAvailable: Bool {
+        guard !unlimited, !dealActive else { return false }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--deal-eligible") { return true }
+        #endif
+        return trialEligible && !dealOptions.isEmpty
+    }
+    func winDeal(session: String) {
+        guard !unlimited, deal?.session != session else { return }
+        deal = PuzzleDeal(won: now, session: session); saveDeal()
+    }
+    private func saveDeal() { if let deal, let data = try? JSONEncoder().encode(deal) { defaults.set(data, forKey: "cloudchess.puzzleDeal") } }
     /// What the Premium card shows for each plan, yearly first.
     struct PlanOption: Identifiable, Equatable {
         let id: String, price: String, yearly: Bool
         let trialLength: String?, trialDuration: String?
+        /// Deal plans: the discounted price per period and how many periods it lasts.
+        var dealPrice: String? = nil
+        var dealPeriods = 0
     }
     var planOptions: [PlanOption] {
-        #if DEBUG
+        if dealActive { return dealOptions }
         // App Review screenshot fixture: the simulator's StoreKit test catalog cannot be relied on.
-        if ProcessInfo.processInfo.arguments.contains("--premium-preview") {
+        if preview {
             return [PlanOption(id: Self.annualID, price: "$59.99", yearly: true, trialLength: "1-month", trialDuration: "1 month"),
                     PlanOption(id: Self.monthlyID, price: "$7.99", yearly: false, trialLength: "7-day", trialDuration: "7 days")]
         }
-        #endif
         return [annual, monthly].compactMap { $0 }.map { product in
             let trial = freeTrial(product)
             return PlanOption(id: product.id, price: product.displayPrice, yearly: product.id == Self.annualID, trialLength: trial?.trialLength, trialDuration: trial?.trialDuration)
         }
     }
+    /// The deal plans' first-year (50%-off) introductory offers, when eligible.
+    var dealOptions: [PlanOption] {
+        if preview {
+            return [PlanOption(id: Self.dealAnnualID, price: "$59.99", yearly: true, trialLength: nil, trialDuration: nil, dealPrice: "$29.99", dealPeriods: 1),
+                    PlanOption(id: Self.dealMonthlyID, price: "$7.99", yearly: false, trialLength: nil, trialDuration: nil, dealPrice: "$3.99", dealPeriods: 12)]
+        }
+        guard trialEligible else { return [] }
+        return [products[Self.dealAnnualID], products[Self.dealMonthlyID]].compactMap { $0 }.compactMap { product in
+            guard let offer = product.subscription?.introductoryOffer, offer.paymentMode != .freeTrial else { return nil }
+            return PlanOption(id: product.id, price: product.displayPrice, yearly: product.id == Self.dealAnnualID, trialLength: nil, trialDuration: nil, dealPrice: offer.displayPrice, dealPeriods: offer.periodCount)
+        }
+    }
     var savingsBadge: Int? {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--premium-preview") { return PlanPricing.savingsPercent(monthly: Decimal(string: "7.99")!, annual: Decimal(string: "59.99")!) }
-        #endif
+        if preview { return PlanPricing.savingsPercent(monthly: Decimal(string: "7.99")!, annual: Decimal(string: "59.99")!) }
         return annualSavingsPercent
     }
     func purchase(planID: String) async {
         guard let product = products[planID] else { return }
         await purchase(product)
     }
-    var needsAdBreak: Bool { !bypassAllowance && !unlimited && allowance.needsBreak(at: now) }
-    var canStartPuzzle: Bool { !checking && storageReady && (bypassAllowance || unlimited || !allowance.needsBreak(at: now)) }
 
     func start() async {
         if startup != nil { while checking { do { try await Task.sleep(for: .milliseconds(30)) } catch { return } }; return }
@@ -159,8 +215,8 @@ import UserMessagingPlatform
         }
         #endif
         unlimited = active; checking = false
-        if active { message = nil }
-        if let group = (monthly ?? annual)?.subscription?.subscriptionGroupID {
+        if active { message = nil; refreshRefillReminder() }
+        if let group = products.values.first?.subscription?.subscriptionGroupID {
             trialEligible = await Product.SubscriptionInfo.isEligibleForIntroOffer(for: group)
         }
         expiry?.cancel()
@@ -183,9 +239,9 @@ import UserMessagingPlatform
             if let next = info.renewalDate { date = next }
         }
         let trial: Bool
-        if #available(iOS 17.2, *) { trial = transaction.offer?.type == .introductory }
-        else { trial = transaction.offerType == .introductory }
-        return Renewal(yearly: plan == annualID, date: date, renews: renews, trial: trial)
+        if #available(iOS 17.2, *) { trial = transaction.offer?.type == .introductory && transaction.offer?.paymentMode == .freeTrial }
+        else { trial = transaction.offerType == .introductory && !productIDs.subtracting([monthlyID, annualID]).contains(transaction.productID) }
+        return Renewal(yearly: yearlyIDs.contains(plan), date: date, renews: renews, trial: trial)
     }
     func loadProducts() async {
         guard !loadingProduct else { return }
@@ -195,14 +251,14 @@ import UserMessagingPlatform
             var found: [String: Product] = [:]
             for product in try await Product.products(for: Self.productIDs) where product.type == .autoRenewable {
                 guard let period = product.subscription?.subscriptionPeriod, period.value == 1 else { continue }
-                if product.id == Self.monthlyID && period.unit == .month { found[product.id] = product }
-                if product.id == Self.annualID && period.unit == .year { found[product.id] = product }
+                let yearly = Self.yearlyIDs.contains(product.id)
+                if period.unit == (yearly ? .year : .month) { found[product.id] = product }
             }
             products = found
             if let group = found.values.first?.subscription?.subscriptionGroupID {
                 trialEligible = await Product.SubscriptionInfo.isEligibleForIntroOffer(for: group)
             }
-            if found.isEmpty { message = "Subscriptions aren’t available right now. Please try again later." }
+            if found[Self.monthlyID] == nil && found[Self.annualID] == nil { message = "Subscriptions aren’t available right now. Please try again later." }
         } catch { message = "The App Store couldn’t be reached. Check your connection and try again." }
     }
     func purchase(_ product: Product) async {
@@ -236,7 +292,7 @@ import UserMessagingPlatform
     }
     func retry() async {
         do {
-            if let data = try readLedger() { allowance = try JSONDecoder().decode(AdAllowance.self, from: data) }
+            if let data = try readLedger() { allowance = try JSONDecoder().decode(HourlyAllowance.self, from: data) }
             storageReady = true; message = nil
         } catch { storageReady = false; message = "Your free puzzles couldn’t be loaded. Please try again." }
         await refreshEntitlements(); await loadProducts()
@@ -246,7 +302,7 @@ import UserMessagingPlatform
     /// so securityd IPC never sits on the main actor during a handoff. The
     /// ledger only changes after that write succeeds (never grant on storage
     /// failure), and admission stays idempotent per session ID.
-    private func update(_ change: @escaping (inout AdAllowance) throws -> Void) async throws {
+    private func update(_ change: @escaping (inout HourlyAllowance) throws -> Void) async throws {
         let previous = ledgerWrite
         let task = Task<Void, Error> { [self] in
             _ = try? await previous?.value
@@ -264,34 +320,52 @@ import UserMessagingPlatform
     }
     func admit(session: String) async throws {
         let paid = unlimited || bypassAllowance, at = now
+        if allowance.admitted(session) || paid { return }
         try await update { ledger in
-            guard ledger.admit(session: session, unlimited: paid, at: at) else { throw AccessError.adBreak }
+            guard ledger.admit(session: session, unlimited: false, at: at) else { throw AccessError.exhausted }
         }
+        if allowance.remaining(at: now) == 0 { refillArmed = true }
+        refreshRefillReminder()
     }
-    /// The batch sizes shown on the break stay fixed until one is watched.
-    func prepareOffer(recent: [Double]) async throws -> AdAllowance.Offer {
-        if let offer = allowance.offer { return offer }
-        try await update { ledger in _ = ledger.prepareOffer(recent: recent) }
-        return allowance.offer ?? AdAllowance.offer(recent: recent)
+
+    // MARK: Refill notification
+    /// Armed when the free puzzles run out; once eight are free again the
+    /// player gets one local notification. Rescheduled whenever puzzles are
+    /// used, cancelled by Premium. Permission is asked when the player chooses
+    /// to wait (closing the run-out card), never at launch.
+    private var refillArmed: Bool {
+        get { defaults.bool(forKey: "cloudchess.refillArmed") }
+        set { defaults.set(newValue, forKey: "cloudchess.refillArmed") }
     }
-    func grant(_ kind: AdAllowance.Break) async throws {
+    func requestRefillReminder() async {
+        guard !unlimited, notificationsEnabled else { return }
+        refillArmed = true
+        let center = UNUserNotificationCenter.current()
+        if await center.notificationSettings().authorizationStatus == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        }
+        refreshRefillReminder()
+    }
+    func refreshRefillReminder() {
+        guard notificationsEnabled else { return }
+        let center = UNUserNotificationCenter.current()
         let at = now
-        try await update { $0.grant(kind, at: at) }
+        guard refillArmed, !unlimited, let date = allowance.available(HourlyAllowance.notifyAt, after: at) else {
+            center.removePendingNotificationRequests(withIdentifiers: [Self.refillNotification])
+            if unlimited || allowance.available(HourlyAllowance.notifyAt, after: at) == nil { refillArmed = false }
+            refillScheduled = nil
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "8 more puzzles are ready"
+        content.body = "Your free puzzles have refilled. Come back and keep solving!"
+        content.sound = .default
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, date.timeIntervalSince(at)), repeats: false)
+        center.add(UNNotificationRequest(identifier: Self.refillNotification, content: content, trigger: trigger))
+        refillScheduled = date
     }
-    /// After a completed ad break: whether to show the Premium card now.
-    func noteAdBreakForUpsell(online: Bool) -> Bool {
-        guard !unlimited else { return false }
-        var next = upsell
-        var roll: (ClosedRange<Int>) -> Int = { Int.random(in: $0) }
-        #if DEBUG
-        if let every = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--upsell-every=") }).flatMap({ Int($0.dropFirst(15)) }) { roll = { _ in every } }
-        #endif
-        let show = next.noteBreak(at: now, eligible: online && !planOptions.isEmpty, roll: roll)
-        upsell = next; saveUpsell(); return show
-    }
-    func declinedUpsell() { guard !unlimited else { return }; upsell.declined(); saveUpsell() }
-    private func saveUpsell() { if let data = try? JSONEncoder().encode(upsell) { upsellDefaults.set(data, forKey: "cloudchess.premiumUpsell") } }
-    enum AccessError: Error { case adBreak, storage }
+
+    enum AccessError: Error { case exhausted, storage }
     private var key: [String: Any] { [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service, kSecAttrAccount as String:"allowance"] }
     private func readLedger() throws -> Data? {
         if let testDefaults { return testDefaults.data(forKey: service) }
@@ -302,7 +376,7 @@ import UserMessagingPlatform
         guard status == errSecSuccess, let data = result as? Data else { throw AccessError.storage }
         return data
     }
-    private func persist(_ ledger: AdAllowance) throws {
+    private func persist(_ ledger: HourlyAllowance) throws {
         try Self.writeLedger(try JSONEncoder().encode(ledger), key: key, defaults: testDefaults, service: service)
     }
     nonisolated private static func writeLedger(_ data: Data, key: [String: Any], defaults: UserDefaults?, service: String) throws {
@@ -313,153 +387,6 @@ import UserMessagingPlatform
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw AccessError.storage }
         } else if status != errSecSuccess { throw AccessError.storage }
-    }
-}
-
-/// Free play depends on ads, which need a connection. Subscribers stay offline-capable.
-@MainActor final class Connectivity: ObservableObject {
-    static let shared = Connectivity()
-    @Published private(set) var online = true
-    private let monitor = NWPathMonitor()
-    private init() {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--offline") { online = false; return }
-        #endif
-        monitor.pathUpdateHandler = { path in
-            let satisfied = path.status == .satisfied
-            Task { @MainActor in Connectivity.shared.online = satisfied }
-        }
-        monitor.start(queue: DispatchQueue(label: "CloudChess.connectivity", qos: .utility))
-    }
-}
-
-/// The rewarded-ad network seam (`GoogleRewardedAds` in shipping builds). A
-/// no-fill while online shows CloudChess's own Premium house ad and still grants
-/// the batch. `show()` returns `.rewarded` after the reward callback, `.dismissed`
-/// when the player closes early (no grant), `.noFill` when nothing loads.
-enum RewardedAdResult { case rewarded, dismissed, noFill }
-@MainActor protocol RewardedAdService { func show() async -> RewardedAdResult }
-struct NoFillAdService: RewardedAdService { func show() async -> RewardedAdResult { .noFill } }
-
-/// Google AdMob rewarded ads with Google's consent SDK (UMP). Info.plist holds
-/// `GADApplicationIdentifier` and `CloudChessRewardedAdUnit`; while either is
-/// empty every request is a no-fill (house ad). Consent (and Apple's tracking
-/// prompt) is gathered at launch for players without Premium; the SDK itself
-/// starts lazily, from a player's fifth puzzle, and only after that consent.
-@MainActor final class GoogleRewardedAds: NSObject, ObservableObject, RewardedAdService, FullScreenContentDelegate {
-    static let shared = GoogleRewardedAds()
-    private let unit: String = {
-        #if DEBUG
-        // Google's sample rewarded unit: development builds never request live ads.
-        return "ca-app-pub-3940256099942544/1712485313"
-        #else
-        return (Bundle.main.object(forInfoDictionaryKey: "CloudChessRewardedAdUnit") as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        #endif
-    }()
-    private let app = (Bundle.main.object(forInfoDictionaryKey: "GADApplicationIdentifier") as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    private var ad: RewardedAd?
-    private var starting = false, started = false, loading = false, rewarded = false, retries = 0
-    private var pending: CheckedContinuation<RewardedAdResult, Never>?
-    private var consent: Task<Void, Never>?
-    @Published private(set) var privacyOptionsRequired = false
-    var configured: Bool { !unit.isEmpty && !app.isEmpty }
-    /// Diagnostic only: off, consent, started, loaded or showing.
-    var status: String { pending != nil ? "showing" : ad != nil ? "loaded" : started ? "started" : starting ? "consent" : "off" }
-    /// Diagnostic only: Apple's tracking authorization (0 not determined, 1 restricted, 2 denied, 3 authorized).
-    var tracking: Int { Int(ATTrackingManager.trackingAuthorizationStatus.rawValue) }
-    func prepare() {
-        guard configured, !starting else { return }
-        starting = true
-        Task { await gatherConsentAndStart() }
-    }
-    /// EEA/UK/Swiss consent and the IDFA explainer, then Apple's ATT prompt.
-    /// Runs once at launch (and again before the SDK starts if Google could not
-    /// be reached); no ad SDK runs and no ad is requested before it finishes.
-    /// Declining limits ad personalization but never blocks free play.
-    func gatherConsent() async {
-        guard configured else { return }
-        if consent == nil { consent = Task { await runConsent() } }
-        await consent?.value
-    }
-    private func runConsent() async {
-        await Self.untilActive()
-        trace("consent update")
-        var updated = true
-        do { try await ConsentInformation.shared.requestConsentInfoUpdate(with: RequestParameters()) } catch { updated = false; trace("consent update failed: \(error)") }
-        trace("consent status \(ConsentInformation.shared.consentStatus.rawValue), form \(ConsentInformation.shared.formStatus.rawValue), presenter \(String(describing: Self.presenter()))")
-        if updated, let root = Self.presenter() { do { try await ConsentForm.loadAndPresentIfRequired(from: root) } catch { trace("consent form failed: \(error)") } }
-        trace("consent done, canRequestAds \(ConsentInformation.shared.canRequestAds)")
-        privacyOptionsRequired = ConsentInformation.shared.privacyOptionsRequirementStatus == .required
-        // Google's explainer normally asks; ask directly when it did not (offline, or no message served).
-        await Self.requestTracking()
-        trace("tracking \(ATTrackingManager.trackingAuthorizationStatus.rawValue)")
-        if !updated { consent = nil }
-    }
-    /// Apple shows its prompt only to an active app and may return without
-    /// showing it while another presentation is ending, so retry briefly.
-    private static func requestTracking() async {
-        for _ in 0..<3 {
-            guard ATTrackingManager.trackingAuthorizationStatus == .notDetermined else { return }
-            await untilActive()
-            _ = await ATTrackingManager.requestTrackingAuthorization()
-            guard ATTrackingManager.trackingAuthorizationStatus == .notDetermined else { return }
-            try? await Task.sleep(for: .seconds(1))
-        }
-    }
-    private static func untilActive() async {
-        while UIApplication.shared.applicationState != .active { try? await Task.sleep(for: .milliseconds(250)) }
-    }
-    private func gatherConsentAndStart() async {
-        await gatherConsent()
-        guard ConsentInformation.shared.canRequestAds else { starting = false; return }
-        _ = await MobileAds.shared.start()
-        trace("SDK started")
-        started = true; load()
-    }
-    private func trace(_ message: @autoclosure () -> String) {
-        #if DEBUG
-        NSLog("[CloudChessAds] %@", message())
-        #endif
-    }
-    private func load() {
-        guard started, !loading, ad == nil else { return }
-        loading = true
-        Task {
-            do {
-                let loaded = try await RewardedAd.load(with: unit, request: Request())
-                loaded.fullScreenContentDelegate = self; ad = loaded; retries = 0; loading = false
-                trace("ad loaded")
-            } catch {
-                trace("ad load failed: \(error)")
-                // Exponential back-off (2…64 s), as Google recommends.
-                retries += 1; loading = false
-                try? await Task.sleep(for: .seconds(pow(2, Double(min(6, retries)))))
-                load()
-            }
-        }
-    }
-    /// Only a loaded ad is shown; otherwise this break is a no-fill (house ad, batch still granted).
-    func show() async -> RewardedAdResult {
-        guard let ad, pending == nil, let root = Self.presenter() else { prepare(); load(); return .noFill }
-        return await withCheckedContinuation { continuation in
-            pending = continuation; rewarded = false
-            ad.present(from: root) { [weak self] in self?.rewarded = true }
-        }
-    }
-    func presentPrivacyOptions() async {
-        guard let root = Self.presenter() else { return }
-        try? await ConsentForm.presentPrivacyOptionsForm(from: root)
-    }
-    private func finish(_ result: RewardedAdResult) {
-        let waiting = pending; pending = nil; ad = nil; waiting?.resume(returning: result); load()
-    }
-    func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) { finish(rewarded ? .rewarded : .dismissed) }
-    func ad(_ ad: FullScreenPresentingAd, didFailToPresentFullScreenContentWithError error: Error) { finish(.noFill) }
-    private static func presenter() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
-        var top = scene?.windows.first { $0.isKeyWindow }?.rootViewController
-        while let next = top?.presentedViewController { top = next }
-        return top
     }
 }
 
@@ -489,38 +416,38 @@ extension Product.SubscriptionPeriod {
 
 struct UnlimitedPuzzlePanel: View {
     @ObservedObject var store: SubscriptionStore
-    /// Shown by the post-ad-break prompt rather than opened by the player.
-    var prompted = false
+    var reason: PremiumReason = .opened
     let close: () -> Void
     @State private var manage = false
     @State private var choice = SubscriptionStore.annualID
     @Environment(\.dynamicTypeSize) private var textSize
     private let ink = Color(rgb:0x192E49)
-    private var selected: SubscriptionStore.PlanOption? { store.planOptions.first { $0.id == choice } ?? store.planOptions.first }
+    private let dealColor = Color(rgb:0xD9622B)
+    private var selected: SubscriptionStore.PlanOption? {
+        store.planOptions.first { $0.id == choice } ?? store.planOptions.first { $0.yearly } ?? store.planOptions.first
+    }
+    private var title: String { reason == .dealWon && store.dealActive ? "You unlocked 50% off!" : "CloudChess Premium" }
 
     var body: some View {
-        CloudPopup(title: "CloudChess Premium", symbol: "cloud.fill", dismiss: close) {
+        CloudPopup(title: title, symbol: reason == .dealWon && store.dealActive ? "tag.fill" : "cloud.fill", dismiss: close) {
             VStack(alignment: .leading, spacing: 12) {
-                if !store.unlimited, let trials = trialSummary {
-                    HStack(spacing: 10) {
-                        Image(systemName: "gift.fill").font(.system(size: 20, weight: .semibold)).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Try Premium free").font(.headline)
-                            Text(trials).font(.subheadline).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }.foregroundStyle(.white).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(rgb: 0x2E8B57), in: RoundedRectangle(cornerRadius: 18))
-                        .accessibilityElement(children: .combine).accessibilityIdentifier("subscription-trial-banner")
-                        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                if reason == .runOut && !store.unlimited { runOutBanner }
+                if store.dealActive {
+                    dealBanner
+                } else if !store.unlimited, reason != .runOut, let trials = trialSummary {
+                    banner(symbol: "gift.fill", title: "Try Premium free", text: trials, color: Color(rgb: 0x2E8B57))
+                        .accessibilityIdentifier("subscription-trial-banner")
                 }
-                if store.unlimited || textSize.isAccessibilitySize {
+                if reason == .runOut && store.dealActive && !store.unlimited {
+                    // Two banners already explain the offer; keep both plans above the fold.
+                } else if store.unlimited || textSize.isAccessibilitySize {
                     benefit("infinity", "Unlimited puzzles")
-                    benefit("play.slash", "No ads")
-                    benefit("airplane", "Play fully offline")
+                    benefit("clock.badge.checkmark", "No hourly limit")
+                    benefit("heart.fill", "Support CloudChess")
                 } else {
                     // Compact tiles leave room for both plans without scrolling.
                     HStack(spacing: 8) {
-                        tile("infinity", "Unlimited puzzles"); tile("play.slash", "No ads"); tile("airplane", "Play fully offline")
+                        tile("infinity", "Unlimited puzzles"); tile("clock.badge.checkmark", "No hourly limit"); tile("heart.fill", "Support CloudChess")
                     }
                 }
                 if store.unlimited {
@@ -537,7 +464,9 @@ struct UnlimitedPuzzlePanel: View {
                     }.frame(maxWidth: .infinity, minHeight: 80)
                 } else {
                     VStack(spacing: 10) {
-                        ForEach(store.planOptions) { option in plan(option, badge: option.yearly ? store.savingsBadge.map { "Save \($0)%" } : nil) }
+                        ForEach(store.planOptions) { option in
+                            plan(option, badge: option.dealPrice != nil ? "50% off" : (option.yearly ? store.savingsBadge.map { "Save \($0)%" } : nil))
+                        }
                     }.padding(.top, 6)
                 }
                 if let message = store.message {
@@ -554,7 +483,7 @@ struct UnlimitedPuzzlePanel: View {
                     Button { if let selected { Task { await store.purchase(planID: selected.id) } } } label: {
                         HStack(spacing: 8) {
                             if store.purchasing { ProgressView().tint(.white) }
-                            Text(selected?.trialLength == nil ? "Subscribe" : "Start free trial")
+                            Text(selected?.dealPrice != nil ? "Claim 50% off" : (selected?.trialLength == nil ? "Subscribe" : "Start free trial"))
                         }.frame(maxWidth: .infinity)
                     }.buttonStyle(CloudActionStyle())
                         .disabled(store.purchasing || selected == nil || store.checking)
@@ -572,8 +501,9 @@ struct UnlimitedPuzzlePanel: View {
                             .accessibilityIdentifier("subscription-restore")
                     }
                 }.font(.footnote).buttonStyle(CloudPressStyle()).frame(minHeight: 44)
-                if prompted && !store.unlimited {
-                    Button("Not now", action: close).font(.footnote.weight(.semibold)).frame(minHeight: 44).accessibilityIdentifier("subscription-not-now")
+                if reason != .opened && !store.unlimited {
+                    Button(reason == .runOut && !store.exhausted ? "Keep playing free" : "Not now", action: close)
+                        .font(.footnote.weight(.semibold)).frame(minHeight: 44).accessibilityIdentifier("subscription-not-now")
                 }
                 if store.message != nil && !store.unlimited {
                     Button("Try again") { Task { await store.retry() } }
@@ -584,6 +514,36 @@ struct UnlimitedPuzzlePanel: View {
         }.manageSubscriptionsSheet(isPresented: $manage)
         .task { await store.start(); if store.products.isEmpty { await store.loadProducts() } }
         .accessibilityIdentifier("subscription-panel")
+    }
+    /// "You've played your 10 free puzzles" with the live refill time.
+    private var runOutBanner: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let next = store.nextAvailable
+            banner(symbol: next == nil ? "checkmark.circle.fill" : "hourglass",
+                   title: next == nil ? "Free puzzles are back" : "Free puzzles used up",
+                   text: next.map { "\(HourlyAllowance.limit) free every hour. Next one at \($0.formatted(date: .omitted, time: .shortened))." } ?? "Keep playing free, or go unlimited.",
+                   color: ink)
+                .accessibilityIdentifier("subscription-runout-banner")
+        }
+    }
+    private var dealBanner: some View {
+        let ends = store.deal.map { $0.expires.formatted(.dateTime.month(.abbreviated).day()) } ?? ""
+        return banner(symbol: "tag.fill", title: "50% off your first year",
+                      text: reason == .dealWon ? "You solved it! Offer ends \(ends)." : "Your puzzle deal. Offer ends \(ends).",
+                      color: dealColor)
+            .accessibilityIdentifier("subscription-deal-banner")
+    }
+    private func banner(symbol: String, title: String, text: String, color: Color) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 20, weight: .semibold)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            }
+        }.foregroundStyle(.white).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(color, in: RoundedRectangle(cornerRadius: 18))
+            .accessibilityElement(children: .combine)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
     /// "1 month free with yearly · 7 days free with monthly", from the eligible offers.
     private var trialSummary: String? {
@@ -621,13 +581,24 @@ struct UnlimitedPuzzlePanel: View {
                         if let badge {
                             Text(badge).font(.caption.weight(.bold)).foregroundStyle(.white)
                                 .padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(Color(rgb:0x2E8B57), in: Capsule()).accessibilityIdentifier("subscription-savings")
+                                .background(option.dealPrice != nil ? dealColor : Color(rgb:0x2E8B57), in: Capsule()).accessibilityIdentifier("subscription-savings")
                         }
                     }
-                    Text("\(option.price) / \(yearly ? "year" : "month")").font(.subheadline)
-                        .accessibilityIdentifier(yearly ? "subscription-annual-price" : "subscription-price")
-                    if let trial = option.trialLength {
-                        Text("\(trial) free trial").font(.caption.weight(.semibold)).foregroundStyle(ink.opacity(0.7))
+                    if let deal = option.dealPrice {
+                        HStack(spacing: 6) {
+                            Text("\(deal) / \(yearly ? "year" : "month")").font(.subheadline.weight(.semibold))
+                            Text(option.price).font(.subheadline).strikethrough().foregroundStyle(ink.opacity(0.5))
+                        }.accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(deal) per \(yearly ? "year" : "month"), was \(option.price)")
+                            .accessibilityIdentifier(yearly ? "subscription-annual-price" : "subscription-price")
+                        Text(yearly ? "First year, then \(option.price) / year" : "For \(option.dealPeriods) months, then \(option.price) / month")
+                            .font(.caption.weight(.semibold)).foregroundStyle(ink.opacity(0.7))
+                    } else {
+                        Text("\(option.price) / \(yearly ? "year" : "month")").font(.subheadline)
+                            .accessibilityIdentifier(yearly ? "subscription-annual-price" : "subscription-price")
+                        if let trial = option.trialLength {
+                            Text("\(trial) free trial").font(.caption.weight(.semibold)).foregroundStyle(ink.opacity(0.7))
+                        }
                     }
                 }.fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
@@ -641,6 +612,11 @@ struct UnlimitedPuzzlePanel: View {
     }
     private func terms(_ option: SubscriptionStore.PlanOption) -> String {
         let period = option.yearly ? "year" : "month"
+        if let deal = option.dealPrice {
+            return option.yearly
+                ? "\(deal) for the first year, then \(option.price) per year. Auto-renews until canceled."
+                : "\(deal) per month for \(option.dealPeriods) months, then \(option.price) per month. Auto-renews until canceled."
+        }
         if let trial = option.trialDuration {
             return "Free for \(trial), then \(option.price) per \(period). Auto-renews until canceled."
         }
@@ -648,107 +624,30 @@ struct UnlimitedPuzzlePanel: View {
     }
 }
 
-/// Offered every few puzzles to free players instead of a paywall.
-struct AdBreakPanel: View {
-    let offer: AdAllowance.Offer
+/// Shown over the board before a deal puzzle: solve it for half-price Premium.
+struct DealPuzzleIntro: View {
     let busy: Bool
-    let watch: (AdAllowance.Break) -> Void
-    let premium: () -> Void
-    private let ink = Color(rgb:0x192E49)
+    let begin: () -> Void
+    private let dealColor = Color(rgb:0xD9622B)
     var body: some View {
-        CloudPopup(title: "Keep playing", symbol: "play.rectangle", dismiss: nil) {
-            VStack(spacing: 12) {
-                choice(.short, symbol: "play.circle.fill", title: "Watch a short ad", gain: offer.short)
-                choice(.long, symbol: "play.rectangle.on.rectangle.fill", title: "Watch \(AdAllowance.longAds) ads in a row", gain: offer.long)
-            }
+        CloudPopup(title: "Deal puzzle", symbol: "tag.fill", dismiss: nil) {
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle().fill(dealColor.opacity(0.16)).frame(width: 86, height: 86)
+                    VStack(spacing: 0) {
+                        Text("50%").font(.system(size: 28, weight: .heavy, design: .rounded))
+                        Text("OFF").font(.system(size: 13, weight: .heavy, design: .rounded))
+                    }.foregroundStyle(dealColor)
+                }.accessibilityHidden(true)
+                Text("Solve this harder puzzle to unlock 50% off CloudChess Premium for a whole year.")
+                    .font(.body.weight(.medium)).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("deal-intro-message")
+                Text("Monthly or yearly. You’ll have a week to claim it.")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: .infinity)
         } actions: {
-            Button(action: premium) {
-                Label("Go ad-free with Premium", systemImage: "cloud.fill").frame(maxWidth: .infinity)
-            }.font(.headline).buttonStyle(CloudPressStyle()).frame(minHeight: 48)
-                .dynamicTypeSize(...DynamicTypeSize.accessibility2).accessibilityIdentifier("ad-break-premium")
-        }.accessibilityIdentifier("ad-break-panel")
-    }
-    private func choice(_ kind: AdAllowance.Break, symbol: String, title: String, gain: Int) -> some View {
-        Button { watch(kind) } label: {
-            HStack(spacing: 14) {
-                Image(systemName: symbol).font(.system(size: 28)).frame(width: 36).accessibilityHidden(true)
-                Text(title).font(.headline).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                Text("+\(gain)").font(.system(size: 22, weight: .bold, design: .rounded)).monospacedDigit()
-                Image(systemName: "puzzlepiece.fill").font(.system(size: 15)).accessibilityHidden(true)
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                .background(kind == .long ? Color(rgb:0xD6E7F6) : .white.opacity(0.6), in: RoundedRectangle(cornerRadius: 20))
-                .overlay(RoundedRectangle(cornerRadius: 20).stroke(ink.opacity(kind == .long ? 0.25 : 0.1), lineWidth: 1))
-                .contentShape(RoundedRectangle(cornerRadius: 20))
-        }.buttonStyle(CloudPressStyle()).disabled(busy)
-            .accessibilityLabel("\(title), \(gain) more puzzles")
-            .accessibilityIdentifier(kind == .short ? "ad-break-short" : "ad-break-long")
-    }
-}
-
-/// Free play stops while offline: ads support it. Subscribers keep playing offline.
-struct OfflinePanel: View {
-    let premium: () -> Void
-    let retry: () -> Void
-    var body: some View {
-        CloudPopup(title: "Hey!", symbol: "wifi.slash", dismiss: nil) {
-            Text("While this app does run offline, we rely on ads to support the app. Please either subscribe or turn on data.")
-                .font(.body).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("offline-message")
-        } actions: {
-            VStack(spacing: 8) {
-                Button(action: premium) { Text("Subscribe").frame(maxWidth: .infinity) }
-                    .buttonStyle(CloudActionStyle()).accessibilityIdentifier("offline-subscribe")
-                Button(action: retry) { Label("Try again", systemImage: "arrow.clockwise").frame(maxWidth: .infinity, minHeight: 48) }
-                    .font(.headline).dynamicTypeSize(...DynamicTypeSize.accessibility2).accessibilityIdentifier("offline-retry")
-            }
-        }.accessibilityIdentifier("offline-panel")
-    }
-}
-
-/// CloudChess's own Premium promotion, shown when no network ad fills.
-struct HouseAdView: View {
-    let index: Int, count: Int, seconds: Double
-    let finish: () -> Void
-    let premium: () -> Void
-    @State private var started = Date()
-    private let ink = Color(rgb:0x192E49)
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.1)) { context in
-            let left = max(0, seconds - context.date.timeIntervalSince(started))
-            ZStack {
-                LinearGradient(colors: [Color(rgb:0x9CC9EE), Color(rgb:0xEAF4FB)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
-                VStack(spacing: 22) {
-                    HStack {
-                        if count > 1 { Text("\(index + 1) / \(count)").font(.subheadline.weight(.semibold)).monospacedDigit().accessibilityLabel("Ad \(index + 1) of \(count)") }
-                        Spacer()
-                        if left > 0 {
-                            ZStack {
-                                Circle().stroke(ink.opacity(0.15), lineWidth: 3)
-                                Circle().trim(from: 0, to: left / seconds).stroke(ink, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
-                                Text("\(Int(left.rounded(.up)))").font(.footnote.weight(.bold)).monospacedDigit()
-                            }.frame(width: 36, height: 36).accessibilityLabel("Ad ends in \(Int(left.rounded(.up))) seconds")
-                        } else {
-                            Button(action: finish) {
-                                Image(systemName: "xmark").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44).background(.white.opacity(0.7), in: Circle())
-                            }.accessibilityLabel("Close ad").accessibilityIdentifier("house-ad-close")
-                        }
-                    }.padding(.horizontal, 24).padding(.top, 16)
-                    Spacer()
-                    Image(systemName: "cloud.fill").font(.system(size: 84, weight: .light)).foregroundStyle(.white)
-                        .shadow(color: ink.opacity(0.18), radius: 16, y: 8).accessibilityHidden(true)
-                    Text("CloudChess Premium").font(.largeTitle.weight(.bold)).multilineTextAlignment(.center)
-                    VStack(spacing: 10) {
-                        Label("Unlimited puzzles", systemImage: "infinity")
-                        Label("No ads", systemImage: "play.slash")
-                        Label("Play fully offline", systemImage: "airplane")
-                    }.font(.title3.weight(.medium))
-                    Spacer()
-                    Button(action: premium) { Text("See plans").frame(maxWidth: .infinity) }
-                        .buttonStyle(CloudActionStyle()).padding(.horizontal, 32).padding(.bottom, 32)
-                        .accessibilityIdentifier("house-ad-premium")
-                }.foregroundStyle(ink).dynamicTypeSize(...DynamicTypeSize.accessibility2)
-            }
-        }.onAppear { started = Date() }
-            .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal).accessibilityIdentifier("house-ad")
+            Button(action: begin) { Label("Let’s go", systemImage: "arrow.right").frame(maxWidth: .infinity) }
+                .buttonStyle(CloudActionStyle()).disabled(busy).accessibilityIdentifier("deal-intro-begin")
+        }.accessibilityIdentifier("deal-intro")
     }
 }

@@ -9,8 +9,6 @@ import SceneKit
 struct CloudChessView:View {
     @StateObject private var game=GameModel()
     @ObservedObject private var subscription=SubscriptionStore.shared
-    @ObservedObject private var connectivity=Connectivity.shared
-    @ObservedObject private var ads=GoogleRewardedAds.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -18,7 +16,8 @@ struct CloudChessView:View {
     @State private var showingProfile=false
     @State private var showingLegal=false
     @State private var scoreEmphasis=false
-    @State private var displayedScoreEvent=0
+    @State private var shownElo:Int?
+    @State private var eloDirection=0
     /// Measured header bottom and bottom-controls top (global points): the board fits between.
     @State private var headerBottom:CGFloat=0
     @State private var dockTop:CGFloat=0
@@ -31,7 +30,7 @@ struct CloudChessView:View {
     /// Pale ink for the few HUD glyphs drawn directly on the sky; cards and
     /// popups keep the global ink on their white chrome.
     private var hudInk:Color {game.night ? Color(red:0.93,green:0.96,blue:1):ink}
-    private var modalVisible:Bool {game.showSubscription || game.showAdBreak || game.showOffline || game.houseAd != nil || settings || showingProfile || showingLegal || game.showInfo || game.showSkip || game.showHint || game.showNoWin || game.showFailure || !game.promotion.isEmpty || game.phase=="error"}
+    private var modalVisible:Bool {game.showSubscription || game.showDealIntro || settings || showingProfile || showingLegal || game.showInfo || game.showSkip || game.showHint || game.showNoWin || game.showFailure || !game.promotion.isEmpty || game.phase=="error"}
     private var sceneryPaused:Bool {modalVisible}
     /// DEBUG tutorial-art captures show only the board (and its material bar).
     private var captureHUD:Double {
@@ -57,7 +56,7 @@ struct CloudChessView:View {
                         Spacer()
                         Button {withAnimation(reduceMotion || !game.motion ? nil:.spring(response:0.4,dampingFraction:0.8)){settings.toggle()}} label:{symbol(settings ? "xmark":"slider.horizontal.3",size:18)}.accessibilityLabel("Settings")
                     }.foregroundStyle(hudInk).padding(.horizontal,27).padding(.top,18).opacity(captureHUD)
-                    // Before any puzzle exists (an ad break or offline card at launch) there is no challenge to describe.
+                    // Before any puzzle exists (the run-out card at launch) there is no challenge to describe.
                     challengeCloud
                         .onGeometryChange(for:CGFloat.self,of:{$0.frame(in:.global).maxY}){headerBottom=$0;updateHUDEdges()}
                         .padding(.top,12).padding(.horizontal,22).opacity(game.puzzle == nil && game.challengeNotice == nil ? 0:captureHUD).accessibilityHidden(game.puzzle == nil && game.challengeNotice == nil)
@@ -73,7 +72,7 @@ struct CloudChessView:View {
                             .accessibilityHidden(game.evaluationPending)
                             .frame(maxWidth:340).padding(.horizontal,24).padding(.bottom,16).allowsHitTesting(false)
                     }
-                    if game.showsMaterialBar,!game.showInfo,!game.presentingReward {
+                    if game.showsMaterialBar,!game.showInfo,!game.presentingReward,!game.waitingForAccess {
                         MaterialBar(pieceTheme:game.displayedPieces,balance:game.materialBalance,start:game.startingMaterial,solverWhite:game.solverWhite,reducedMotion:reduceMotion || !game.motion)
                             .frame(maxWidth:340)
                             .onGeometryChange(for:CGFloat.self,of:{$0.frame(in:.global).minY}){barTop=$0;updateHUDEdges()}
@@ -148,21 +147,13 @@ struct CloudChessView:View {
                 if game.showSkip || game.showHint {confirmationPanel.zIndex(15)}
                 if game.showNoWin {noWinPanel.zIndex(15)}
                 if game.showFailure {failurePanel.zIndex(14)}
-                if game.showAdBreak,let offer=game.adOffer,!game.showSubscription {
-                    AdBreakPanel(offer:offer,busy:game.busy,watch:{kind in Task{await game.watchAdBreak(kind)}},premium:{game.showSubscription=true}).zIndex(16)
-                }
-                if game.showOffline && !game.showSubscription {
-                    OfflinePanel(premium:{game.showSubscription=true},retry:{Task{await game.continueWithAccess()}}).zIndex(16)
-                }
-                if let ad=game.houseAd {
-                    HouseAdView(index:ad.index,count:ad.count,seconds:game.houseAdSeconds,finish:{game.finishHouseAd()},premium:{game.showSubscription=true}).id(ad.id).transition(.opacity).zIndex(18)
+                if game.showDealIntro && !game.showSubscription {
+                    DealPuzzleIntro(busy:game.busy,begin:{game.beginDealPuzzle()}).zIndex(16)
                 }
                 if game.showSubscription {
-                    UnlimitedPuzzlePanel(store:subscription,prompted:game.premiumPrompt,close:{game.closeSubscription()}).zIndex(20)
+                    UnlimitedPuzzlePanel(store:subscription,reason:game.premiumReason,close:{game.closeSubscription()}).zIndex(20)
                 }
-                if game.waitingForAccess && !game.showSubscription && !game.showAdBreak && !game.showOffline && game.houseAd == nil {
-                    VStack { Spacer();Button("Continue playing") {Task{await game.continueWithAccess()}}.buttonStyle(CloudActionStyle()).padding(.bottom,90) }.zIndex(4)
-                }
+                if game.waitingForAccess && !game.showSubscription {waitingControl.zIndex(4)}
                 }.accessibilityHidden(game.presentingReward).allowsHitTesting(!game.presentingReward)
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--uitesting") {
@@ -175,18 +166,31 @@ struct CloudChessView:View {
         .environment(\.cloudMotion,game.motion)
         .statusBarHidden(true)
         .task{game.configureMotion(reduced:reduceMotion);game.configureNight(animated:false);await game.start()}
-        .task{await game.requestAdConsent()}
         // Switching between cards remains one overlay transaction and one save.
         .onChange(of:modalVisible || game.replayActive){_,_ in updateOverlay()}
         .onChange(of:scenePhase){_,phase in game.setActive(phase == .active);if phase == .active {Task{await subscription.refreshEntitlements()}};if phase == .background {settings=false;showingProfile=false;showingLegal=false;game.showSkip=false;game.showHint=false;game.showNoWin=false;game.promotion=[];game.didEnterBackground()};if phase != .active {game.world.onCancelDrag?()};if phase == .background,ProfileAnalysisFeature.enabled {Task{await OnDeviceProfiles.shared.pause()}}}
         .onChange(of:game.motion){_,_ in game.configureMotion(reduced:reduceMotion)}
-        .onChange(of:connectivity.online){_,_ in Task{await game.accessConditionsChanged()}}
         .onChange(of:subscription.unlimited){_,unlimited in if unlimited && game.waitingForAccess && !game.showSubscription {Task{await game.continueWithAccess()}}}
         .onChange(of:reduceMotion){_,_ in game.configureMotion(reduced:reduceMotion)}
     }
     private func updateOverlay() {
         game.world.onCancelDrag?()
         game.setOverlay(modalVisible || game.replayActive)
+    }
+    /// Free puzzles used up: the refill time (opening Premium on tap), then
+    /// "Continue playing" once one is free; GameModel also continues by itself.
+    private var waitingControl:some View {
+        VStack {
+            Spacer()
+            TimelineView(.periodic(from:.now,by:1)) {_ in
+                if let next=subscription.nextAvailable {
+                    Button {game.showRunOut()} label:{Label("Next free puzzle at \(next.formatted(date:.omitted,time:.shortened))",systemImage:"hourglass")}
+                        .buttonStyle(CloudActionStyle()).accessibilityIdentifier("waiting-next-free")
+                } else {
+                    Button("Continue playing") {Task{await game.continueWithAccess()}}.buttonStyle(CloudActionStyle()).accessibilityIdentifier("continue-playing")
+                }
+            }.padding(.horizontal,32).padding(.bottom,90)
+        }
     }
     private var replayControls:some View {
         VStack {
@@ -209,23 +213,33 @@ struct CloudChessView:View {
     }
     private var scoreDisplay:some View {
         VStack(spacing:2) {
-            Text(Int(game.liveScore).formatted()).lineLimit(1).minimumScaleFactor(0.6).font(.system(size:38,weight:.bold,design:.rounded)).monospacedDigit()
-                .foregroundStyle(scoreEmphasis ? (game.scoreDirection>0 ? (game.night ? Color(red:0.45,green:0.85,blue:0.62):Color(red:0.10,green:0.48,blue:0.31)):(game.night ? Color(red:1.0,green:0.50,blue:0.56):Color(red:0.80,green:0.13,blue:0.22))):hudInk)
+            // The current puzzle's Elo. A new puzzle pulses green when it is
+            // harder than the last one shown and red when easier.
+            HStack(alignment:.firstTextBaseline,spacing:5) {
+                Text(game.displayedElo.map{String($0)} ?? "–").lineLimit(1).minimumScaleFactor(0.6).font(.system(size:38,weight:.bold,design:.rounded)).monospacedDigit()
+                    .contentTransition(.numericText())
+                Text("ELO").font(.system(size:15,weight:.heavy,design:.rounded)).opacity(0.72)
+            }
+                .foregroundStyle(scoreEmphasis ? (eloDirection>0 ? (game.night ? Color(red:0.45,green:0.85,blue:0.62):Color(red:0.10,green:0.48,blue:0.31)):(game.night ? Color(red:1.0,green:0.50,blue:0.56):Color(red:0.80,green:0.13,blue:0.22))):hudInk)
                 .scaleEffect(scoreEmphasis && !reduceMotion && game.motion ? 1.34:1)
-                .contentTransition(.numericText()).accessibilityIdentifier("live-score")
-                .animation(reduceMotion || !game.motion ? nil:.spring(response:0.38,dampingFraction:0.65),value:game.liveScore)
+                .accessibilityElement(children:.ignore).accessibilityLabel("Puzzle Elo").accessibilityValue(game.displayedElo.map{String($0)} ?? "None")
+                .accessibilityIdentifier("live-score")
+                .animation(reduceMotion || !game.motion ? nil:.spring(response:0.38,dampingFraction:0.65),value:game.displayedElo)
                 .onDisappear {scoreEmphasis=false}
-                .task(id:game.scoreFeedbackID) {
-                    guard game.scoreFeedbackID>displayedScoreEvent else{return}
-                    displayedScoreEvent=game.scoreFeedbackID
+                .task(id:game.displayedElo) {
+                    guard let elo=game.displayedElo else{return}
+                    let previous=shownElo;shownElo=elo
+                    guard let previous,previous != elo else{return}
+                    eloDirection=elo>previous ? 1:-1
+                    do {try await Task.sleep(for:.seconds(0.3))} catch {return}
                     withAnimation(.easeOut(duration:0.12)){scoreEmphasis=true}
                     do {try await Task.sleep(for:.seconds(0.95))} catch {return}
                     withAnimation(.easeOut(duration:0.3)){scoreEmphasis=false}
                 }
-            HStack(spacing:4) {Image(systemName:"crown.fill");Text(Int(game.coach.scoring?.best ?? 0).formatted()).monospacedDigit()}
+            HStack(spacing:4) {Image(systemName:"crown.fill");Text(game.bestElo.map{String($0)} ?? "–").monospacedDigit()}
                 .font(.system(size:13,weight:.semibold)).foregroundStyle(hudInk.opacity(0.6)).padding(.top,2)
-                .accessibilityElement(children:.ignore).accessibilityLabel("All-time high")
-                .accessibilityValue(Int(game.coach.scoring?.best ?? 0).formatted()).accessibilityIdentifier("all-time-high")
+                .accessibilityElement(children:.ignore).accessibilityLabel("Best solved Elo")
+                .accessibilityValue(game.bestElo.map{String($0)} ?? "None").accessibilityIdentifier("all-time-high")
             if game.challengeKind.usesHearts,game.puzzle != nil {
                 HStack(spacing:7) {ForEach(0..<3) {i in
                     Image(systemName:i<game.coach.remainingHearts ? "heart.fill":"heart")
@@ -249,6 +263,11 @@ struct CloudChessView:View {
                         // A custom button style otherwise hits only the 17pt glyph.
                         .contentShape(Rectangle())
                 }.accessibilityLabel("Challenge information").disabled(game.busy)
+            }
+            if game.dealPuzzle,game.coach.session?.recorded==false {
+                Label("50% off deal",systemImage:"tag.fill").font(.system(size:13,weight:.bold,design:.rounded)).foregroundStyle(.white)
+                    .padding(.horizontal,10).padding(.vertical,4).background(Color(red:0.85,green:0.38,blue:0.17),in:Capsule())
+                    .padding(.top,-4).accessibilityIdentifier("deal-badge")
             }
             if game.challengeKind == .tactics,let p=game.puzzle {
                 HStack(spacing:7) {ForEach(0..<p.solverMoves,id:\.self) {i in
@@ -297,10 +316,9 @@ struct CloudChessView:View {
     private var settingsPanel:some View {
         CloudPopup(title:"Settings",symbol:"slider.horizontal.3",dismiss:{settings=false}) {
             VStack(spacing:10) {
-                menuRow(subscription.unlimited ? "Premium":"Go Premium",symbol:"cloud.fill") {settings=false;game.showSubscription=true}
+                menuRow(subscription.unlimited ? "Premium":(subscription.dealActive ? "Claim 50% off Premium":"Go Premium"),symbol:subscription.dealActive ? "tag.fill":"cloud.fill") {settings=false;game.openPremium()}
                 if ProfileAnalysisFeature.enabled {menuRow("Profile analysis",symbol:"person.crop.circle") {settings=false;showingProfile=true}}
                 menuRow("Privacy & support",symbol:"hand.raised") {settings=false;showingLegal=true}
-                if ads.privacyOptionsRequired {menuRow("Ad privacy choices",symbol:"checkmark.shield") {settings=false;Task{await ads.presentPrivacyOptions()}}}
                 Divider().padding(.vertical,4)
                 preferenceRow("Sound & haptics",symbol:"speaker.wave.2",value:$game.sound,identifier:"Toggle sound")
                 preferenceRow("Cloud motion",symbol:"wind",value:$game.motion,identifier:"Toggle motion")
@@ -379,9 +397,9 @@ struct CloudChessView:View {
         let title=skip ? "Skip this puzzle?":game.hintTitle
         return CloudPopup(title:title,symbol:skip ? "forward.end":"lightbulb",dismiss:cancelConfirmation) {
             if skip {
-                Text("Skipping costs \(Int(ChallengeScore.value(rating:game.puzzle?.rating ?? 400,kind:game.challengeKind)*0.5).formatted()) points—half this puzzle’s value.").font(.body).foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal:false,vertical:true)
+                Text(game.dealPuzzle ? "Skipping counts as a miss and gives up this puzzle’s 50% deal.":"Skipping counts as a miss, so your next puzzles get a little easier.").font(.body).foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("skip-cost")
             } else {
-                HintCostGraphic(reward:game.puzzleReward,reduced:reduceMotion || !game.motion)
+                HintCostGraphic(reduced:reduceMotion || !game.motion)
             }
         } actions: {
             VStack(spacing:8) {
@@ -528,9 +546,10 @@ struct UndoTipToast:View {
     }
 }
 
-/// The hint's price at a glance: the reward bar loses a 10% slice.
+/// The hint's price at a glance: the reward bar loses a 10% slice. Points are
+/// not shown (the HUD shows Elo); a smaller reward slows the Elo climb.
 struct HintCostGraphic:View {
-    let reward:Double,reduced:Bool
+    let reduced:Bool
     @State private var cut=false
     private let ink=Color(red:0.10,green:0.18,blue:0.29)
     private let keep=Color(red:0.18,green:0.62,blue:0.38),lose=Color(red:0.86,green:0.27,blue:0.33)
@@ -552,13 +571,11 @@ struct HintCostGraphic:View {
                 }
             }.frame(height:18).accessibilityHidden(true)
             HStack(spacing:10) {
-                Text(Int(reward).formatted()).strikethrough(cut,color:lose)
-                Image(systemName:"arrow.right").font(.system(size:15,weight:.bold)).accessibilityHidden(true)
-                Text(Int(reward*0.9).formatted()).foregroundStyle(keep)
+                Text("Puzzle reward")
                 Text("−10%").font(.system(size:15,weight:.bold,design:.rounded)).foregroundStyle(.white)
                     .padding(.horizontal,8).padding(.vertical,3).background(lose,in:Capsule())
-            }.font(.system(size:20,weight:.bold,design:.rounded)).monospacedDigit().foregroundStyle(ink)
-                .accessibilityElement(children:.ignore).accessibilityLabel("This puzzle’s reward drops 10%, from \(Int(reward).formatted()) to \(Int(reward*0.9).formatted()) points. Your score stays the same.")
+            }.font(.system(size:20,weight:.bold,design:.rounded)).foregroundStyle(ink)
+                .accessibilityElement(children:.ignore).accessibilityLabel("A hint lowers this puzzle’s reward by 10%, so your Elo climbs a little slower.")
                 .accessibilityIdentifier("hint-cost")
         }.frame(maxWidth:.infinity).padding(.vertical,4)
             .onAppear {withAnimation(reduced ? nil:.spring(response:0.55,dampingFraction:0.6).delay(0.35)){cut=true}}

@@ -169,8 +169,12 @@ import Foundation
         for (seed,n) in attemptsToGoal.enumerated() {check(n>=100 && n<=160,"Organic seed \(seed): attempts to goal \(n) must be within 100…160")}
         check(organicMeans.low<=organicMeans.mid-500,"Organic low bucket mean \(organicMeans.low) must sit at least 500 below the mid bucket \(organicMeans.mid)")
         check(organicMeans.high>=organicMeans.mid-75,"Organic high bucket mean \(organicMeans.high) must not fall more than 75 below the mid bucket \(organicMeans.mid) (ceiling plateau)")
-        check(highCeilingShare>=0.85,"At least 85% of high-score picks must be within 150 of their stratum ceiling (\(highCeilingShare))")
-        check(organicGaps.high>=(-100),"Mean gap to the stratum ceiling above \(highBucket) points must be at least -100 (\(organicGaps.high))")
+        // 2.2 (December 2026): mirrored repeats of a seen source are now penalised
+        // (PuzzleVariety.mirroredRepeatPenalty), so a perfect player who has used
+        // up a thin stratum's few hardest items gets slightly easier unseen ones
+        // instead of their reflections. Thresholds were 85% / -100 before.
+        check(highCeilingShare>=0.70,"At least 70% of high-score picks must be within 150 of their stratum ceiling (\(highCeilingShare))")
+        check(organicGaps.high>=(-130),"Mean gap to the stratum ceiling above \(highBucket) points must be at least -130 (\(organicGaps.high))")
         check(organicSpearman>0.1,"Spearman(score, rating) over organic picks must be positive (\(organicSpearman))")
         for (seed,a) in finalAbilities.enumerated() {check(a>2300,"Organic seed \(seed): final ability \(a) must exceed 2300")}
         for (seed,t) in finalTargets.enumerated() {check(t==0.52,"Organic seed \(seed): fast clean solves must lock the 0.52 target (\(t))")}
@@ -184,7 +188,8 @@ import Foundation
         let presentedReviews=struggle.filter(\.review)
         let reviewShare=Double(presentedReviews.count)/Double(max(1,struggle.count))
         check(reviewShare<=0.08,"Struggle run: presented reviews \(presentedReviews.count)/\(struggle.count) must be at most 8% of picks")
-        check(struggleMeans.high>=1750,"Struggle run: high bucket mean rating \(struggleMeans.high) must be at least 1750")
+        // 2.2: the mirrored-repeat penalty costs ~25 here (was 1750; see the ceiling note above).
+        check(struggleMeans.high>=1700,"Struggle run: high bucket mean rating \(struggleMeans.high) must be at least 1700")
         for r in presentedReviews {check(r.reviewEligible,"Struggle run attempt \(r.attempt): presented review \(r.id) must pass eligibleReview")}
         for r in presentedReviews {check(r.probability>=0.30 && r.probability<=0.85,"Struggle run attempt \(r.attempt): review predicted success \(r.probability) must lie in 0.30…0.85")}
         let struggleAttempts=attemptsToGoal[struggleStart]

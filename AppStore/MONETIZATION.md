@@ -1,5 +1,12 @@
 # CloudChess Unlimited — monetization branch
 
+> **December 2, 2026 (2.2): ads removed.** Free play is again an hourly quota:
+> 10 puzzles per rolling hour (`HourlyAllowance.limit`), every started puzzle
+> counted once, with a local notification when 8 are free again. The run-out
+> Premium card replaces ad breaks. Free players meet a harder deal puzzle every
+> 10–15 puzzles; solving it unlocks the deal plans' 50%-off first year. Details:
+> [docs/PLAY_ON_AND_ADS.md](../docs/PLAY_ON_AND_ADS.md) ("Release 2.2").
+
 > **November 4, 2026: superseded in part.** Free play no longer has an hourly
 > quota. After an 8-puzzle/10-minute introduction, free players choose a short
 > rewarded ad or a three-ad set to unlock a pace-sized batch (3–8 or 15–20
