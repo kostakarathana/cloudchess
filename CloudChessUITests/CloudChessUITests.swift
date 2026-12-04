@@ -1,6 +1,5 @@
 import XCTest
 import UIKit
-import StoreKitTest
 final class CloudChessUITests:XCTestCase {
     /// Captures real rendered gameplay; no composited or invented app UI.
     func testAppStoreScreenshotSet() throws {
@@ -76,321 +75,46 @@ final class CloudChessUITests:XCTestCase {
         capture(app,"improve-won")
         app.terminate()
     }
-    /// With the hourly free puzzles used up (`--allowance-used=10`), the run-out Premium card opens at launch.
-    private func openRunOutPremium(_ app:XCUIApplication) {
-        XCTAssertTrue(app.descendants(matching:.any)["subscription-panel"].waitForExistence(timeout:45))
-        XCTAssertEqual(puzzleValues(app)["premium"],"runOut")
-    }
-    /// App Review screenshot of the Premium card with both plans (DEBUG plan fixture).
-    @MainActor func testPremiumReviewScreenshot() throws {
+    /// 2.2 is a paid app: no Premium entry, no purchase card and no hourly limit,
+    /// so eleven puzzles in a row (more than the old free allowance) all start.
+    @MainActor func testPaidVersionHasNoLimitsOrPurchases() throws {
         continueAfterFailure=false
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--premium-preview","--reduced-motion"]
-        app.launch();openRunOutPremium(app)
-        XCTAssertTrue(app.staticTexts["subscription-annual-price"].waitForExistence(timeout:20))
-        XCTAssertEqual(app.staticTexts["subscription-savings"].label,"Save 37%")
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"Free for 1 month, then $59.99 per year. Auto-renews until canceled.")
-        XCTAssertEqual(app.buttons["subscription-buy"].label,"Start free trial")
-        XCTAssertFalse(app.staticTexts["No ads"].exists,"Premium no longer advertises ads")
-        Thread.sleep(forTimeInterval:1)
-        let shot=XCTAttachment(screenshot:app.screenshot());shot.name="premium-review";shot.lifetime = .keepAlways;add(shot)
-        app.buttons["subscription-plan-monthly"].tap()
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"Free for 7 days, then $7.99 per month. Auto-renews until canceled.")
-        let monthly=XCTAttachment(screenshot:app.screenshot());monthly.name="premium-review-monthly";monthly.lifetime = .keepAlways;add(monthly)
-    }
-    /// App Review screenshot of the won puzzle deal (both deal plans, 50% off the first year).
-    @MainActor func testDealReviewScreenshot() throws {
-        continueAfterFailure=false
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--deal-won","--premium-preview","--board=6x6","--puzzle-mate=2","--reduced-motion"]
+        let app=XCUIApplication();app.launchArguments=["--uitesting","--board=6x6","--puzzle-mate=2","--reduced-motion"]
         app.launch();puzzleReady(app,timeout:90)
         app.buttons["Settings"].tap()
-        let row=app.buttons["Claim 50% off Premium"];XCTAssertTrue(row.waitForExistence(timeout:5));row.tap()
-        XCTAssertTrue(app.descendants(matching:.any)["subscription-deal-banner"].waitForExistence(timeout:10))
-        XCTAssertEqual(app.buttons["subscription-buy"].label,"Claim 50% off")
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"$29.99 for the first year, then $59.99 per year. Auto-renews until canceled.")
-        XCTAssertFalse(app.descendants(matching:.any)["subscription-trial-banner"].exists,"The deal replaces the free trials")
-        Thread.sleep(forTimeInterval:1)
-        let shot=XCTAttachment(screenshot:app.screenshot());shot.name="deal-review-annual";shot.lifetime = .keepAlways;add(shot)
-        app.buttons["subscription-plan-monthly"].tap()
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"$3.99 per month for 12 months, then $7.99 per month. Auto-renews until canceled.")
-        let monthly=XCTAttachment(screenshot:app.screenshot());monthly.name="deal-review-monthly";monthly.lifetime = .keepAlways;add(monthly)
+        XCTAssertTrue(app.buttons["Privacy & support"].waitForExistence(timeout:5))
+        for label in ["Go Premium","Premium","Claim 50% off Premium","Ad privacy choices"] {XCTAssertFalse(app.buttons[label].exists,"\(label) is gone in the paid app")}
+        app.buttons["Close settings"].tap()
+        var seen=Set<String>()
+        for n in 0..<11 {
+            let id=puzzleValues(app)["id"]!;seen.insert(id)
+            app.buttons["Skip puzzle"].tap();app.buttons["confirm-action"].tap()
+            let next=XTCWait(app,"NOT value CONTAINS %@","id:\(id),")
+            XCTAssertEqual(next,.completed,"Puzzle \(n+2) starts")
+            puzzleReady(app,timeout:90)
+            XCTAssertFalse(app.descendants(matching:.any)["subscription-panel"].exists,"No purchase card")
+        }
+        XCTAssertEqual(seen.count,11)
     }
-    @MainActor func testSubscriptionPurchaseRestoreAndRevocation() throws {
-        continueAfterFailure=false
-        let store=try SKTestSession(configurationFileNamed:"CloudChess")
-        store.resetToDefaultState();store.clearTransactions();store.disableDialogs=true
-        defer {store.clearTransactions()}
-        let app=XCUIApplication()
-        app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--reduced-motion"]
-        app.launch();openRunOutPremium(app)
-        let buy=app.buttons["subscription-buy"]
-        XCTAssertTrue(buy.waitForExistence(timeout:45))
-        let priced=XCTNSPredicateExpectation(predicate:NSPredicate(format:"enabled == true"),object:buy)
-        XCTAssertEqual(XCTWaiter.wait(for:[priced],timeout:20),.completed)
-        XCTAssertTrue(app.staticTexts["subscription-price"].label.contains("7.99"))
-        XCTAssertTrue(app.staticTexts["subscription-annual-price"].label.contains("59.99"))
-        XCTAssertEqual(app.staticTexts["subscription-savings"].label,"Save 37%","59.99 vs 12 × 7.99, rounded down")
-        XCTAssertTrue(app.staticTexts["1-month free trial"].exists);XCTAssertTrue(app.staticTexts["7-day free trial"].exists)
-        XCTAssertEqual(buy.label,"Start free trial")
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"Free for 1 month, then $59.99 per year. Auto-renews until canceled.")
-        let shot=XCTAttachment(screenshot:app.screenshot());shot.name="Premium plans with trials";shot.lifetime = .keepAlways;add(shot)
-        app.buttons["subscription-plan-monthly"].tap()
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"Free for 7 days, then $7.99 per month. Auto-renews until canceled.")
-        buy.tap()
-        XCTAssertTrue(app.staticTexts["subscription-active"].waitForExistence(timeout:20))
-        app.buttons["subscription-continue"].tap();puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["unlimited"],"1")
-        // Relaunch: StoreKit restores entitlement itself; the hourly limit no longer applies.
-        app.terminate();app.launchArguments=["--uitesting","--monetization-testing","--preserve-allowance","--preserve-coach","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["unlimited"],"1");XCTAssertEqual(puzzleValues(app)["waiting"],"0")
-        app.buttons["Settings"].tap();app.buttons["Premium"].tap()
-        try store.expireSubscription(productIdentifier:"com.maroon.CloudChess.unlimited.monthly")
-        XCTAssertTrue(app.buttons["subscription-restore"].waitForExistence(timeout:20))
-        app.buttons["subscription-restore"].tap()
-        XCTAssertTrue(app.staticTexts["No active subscription was found for this Apple Account."].waitForExistence(timeout:20))
+    private func XTCWait(_ app:XCUIApplication,_ format:String,_ arg:String)->XCTWaiter.Result {
+        XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:format,arg),object:app.otherElements["puzzle-status"])],timeout:90)
     }
-    /// The real StoreKit test catalog: a won deal sells the deal plan's 50%-off first year.
-    @MainActor func testDealPurchaseUsesHalfPriceIntroOffer() throws {
-        continueAfterFailure=false
-        let store=try SKTestSession(configurationFileNamed:"CloudChess")
-        store.resetToDefaultState();store.clearTransactions();store.disableDialogs=true
-        defer {store.clearTransactions()}
-        let app=XCUIApplication()
-        app.launchArguments=["--uitesting","--monetization-testing","--deal-won","--allowance-used=10","--reduced-motion"]
-        app.launch();openRunOutPremium(app)
-        XCTAssertTrue(app.descendants(matching:.any)["subscription-deal-banner"].waitForExistence(timeout:20))
-        let buy=app.buttons["subscription-buy"]
-        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"enabled == true"),object:buy)],timeout:20),.completed)
-        XCTAssertEqual(buy.label,"Claim 50% off")
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"$29.99 for the first year, then $59.99 per year. Auto-renews until canceled.")
-        app.buttons["subscription-plan-monthly"].tap()
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"$3.99 per month for 12 months, then $7.99 per month. Auto-renews until canceled.")
-        let shot=XCTAttachment(screenshot:app.screenshot());shot.name="Deal plans from the StoreKit catalog";shot.lifetime = .keepAlways;add(shot)
-        buy.tap()
-        XCTAssertTrue(app.staticTexts["subscription-active"].waitForExistence(timeout:20))
-        let transaction=try XCTUnwrap(store.allTransactions().last)
-        XCTAssertEqual(transaction.productIdentifier,"com.maroon.CloudChess.deal.monthly")
-        app.buttons["subscription-continue"].tap();puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["unlimited"],"1");XCTAssertEqual(puzzleValues(app)["dealWon"],"0","A subscriber has no open deal")
-    }
-    @MainActor func testSubscriptionPendingDoesNotUnlock() throws {
-        continueAfterFailure=false
-        let store=try SKTestSession(configurationFileNamed:"CloudChess")
-        store.resetToDefaultState();store.clearTransactions();store.disableDialogs=true;store.askToBuyEnabled=true
-        defer {store.clearTransactions()}
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--reduced-motion"]
-        app.launch();openRunOutPremium(app);let buy=app.buttons["subscription-buy"]
-        XCTAssertTrue(buy.waitForExistence(timeout:45))
-        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"enabled == true"),object:buy)],timeout:20),.completed)
-        buy.tap()
-        XCTAssertTrue(app.staticTexts["subscription-message"].waitForExistence(timeout:10))
-        XCTAssertTrue(app.staticTexts["subscription-message"].label.contains("approval"))
-        XCTAssertFalse(app.buttons["subscription-continue"].exists)
-        let transaction=try XCTUnwrap(store.allTransactions().last)
-        try store.approveAskToBuyTransaction(identifier:transaction.identifier)
-        XCTAssertTrue(app.staticTexts["subscription-active"].waitForExistence(timeout:20))
-        try store.refundTransaction(identifier:transaction.identifier)
-        XCTAssertTrue(app.buttons["subscription-buy"].waitForExistence(timeout:20))
-        XCTAssertFalse(app.buttons["subscription-continue"].exists)
-    }
-    @MainActor func testSubscriptionLargeTextAndDismissal() throws {
-        continueAfterFailure=false
-        let app=XCUIApplication()
-        app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--reduced-motion","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"]
-        app.launch();openRunOutPremium(app)
-        let close=app.buttons["Close cloudchess premium"]
-        XCTAssertTrue(close.waitForExistence(timeout:30))
-        XCTAssertTrue(close.isHittable);XCTAssertTrue(app.frame.contains(close.frame))
-        XCTAssertTrue(app.buttons["subscription-restore"].isHittable)
-        XCTAssertTrue(app.buttons["subscription-buy"].exists)
-        XCTAssertFalse(app.buttons["square-a1"].exists)
-        let image=XCTAttachment(screenshot:app.screenshot());image.name="Accessible Premium panel";image.lifetime = .keepAlways;add(image)
-        close.tap()
-        let waiting=app.buttons["waiting-next-free"]
-        XCTAssertTrue(waiting.waitForExistence(timeout:5),"Closing the run-out card shows when the next free puzzle comes, not a dead end")
-        XCTAssertTrue(waiting.isHittable)
-    }
-    /// Ten free puzzles per rolling hour, however they end: the tenth is admitted,
-    /// resuming it is free, skipping it still counts, then the run-out card invites
-    /// Premium and closing it leaves an honest wait (board stays blocked).
-    @MainActor func testHourlyLimitRunOutCardAndWaiting() throws {
-        continueAfterFailure=false
-        var app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=9","--premium-preview","--board=6x6","--puzzle-mate=2","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["freeRemaining"],"0","The tenth puzzle this hour is admitted")
-        let id=puzzleValues(app)["id"]
-        app.terminate()
-        app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--preserve-allowance","--preserve-coach","--premium-preview","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["id"],id,"Relaunch resumes the admitted puzzle");XCTAssertEqual(puzzleValues(app)["freeRemaining"],"0")
-        XCTAssertEqual(puzzleValues(app)["waiting"],"0")
-        app.buttons["Skip puzzle"].tap();app.buttons["confirm-action"].tap()
-        XCTAssertTrue(app.descendants(matching:.any)["subscription-panel"].waitForExistence(timeout:40))
-        XCTAssertEqual(puzzleValues(app)["premium"],"runOut")
-        let banner=app.descendants(matching:.any)["subscription-runout-banner"]
-        XCTAssertTrue(banner.waitForExistence(timeout:5));XCTAssertTrue(banner.label.contains("Free puzzles used up"),banner.label)
-        XCTAssertTrue(banner.label.contains("10 free every hour. Next one at"),banner.label)
-        XCTAssertFalse(app.descendants(matching:.any)["subscription-trial-banner"].exists,"Trials show in the plan rows; one banner at a time")
-        XCTAssertTrue(app.buttons["subscription-not-now"].exists)
-        Thread.sleep(forTimeInterval:0.8)
-        let card=XCTAttachment(screenshot:app.screenshot());card.name="Run-out Premium card";card.lifetime = .keepAlways;add(card)
-        app.buttons["subscription-not-now"].tap()
-        let waiting=app.buttons["waiting-next-free"]
-        XCTAssertTrue(waiting.waitForExistence(timeout:5));XCTAssertTrue(waiting.label.contains("Next free puzzle at"),waiting.label)
-        XCTAssertEqual(puzzleValues(app)["waiting"],"1");XCTAssertEqual(puzzleValues(app)["phase"],"limited")
-        Thread.sleep(forTimeInterval:0.8)
-        let wait=XCTAttachment(screenshot:app.screenshot());wait.name="Waiting for the next free puzzle";wait.lifetime = .keepAlways;add(wait)
-        waiting.tap()
-        XCTAssertTrue(app.descendants(matching:.any)["subscription-panel"].waitForExistence(timeout:5),"The wait button reopens Premium")
-        app.buttons["subscription-not-now"].tap()
-        // Still blocked after relaunch: the count lives in the Keychain-backed ledger, not the coach.
-        app.terminate()
-        app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--preserve-allowance","--preserve-coach","--premium-preview","--reduced-motion"]
-        app.launch();openRunOutPremium(app)
-    }
-    /// When a slot frees while waiting, the next puzzle starts by itself.
-    @MainActor func testFreePuzzleReturnsAndPlayContinues() throws {
-        continueAfterFailure=false
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--allowance-age=3585","--premium-preview","--board=6x6","--reduced-motion"]
-        app.launch();openRunOutPremium(app)
-        app.buttons["subscription-not-now"].tap()
-        XCTAssertTrue(app.buttons["waiting-next-free"].waitForExistence(timeout:5))
-        puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["waiting"],"0");XCTAssertNotEqual(puzzleValues(app)["id"],"")
-        let left=Int(puzzleValues(app)["freeRemaining"] ?? "") ?? -1
-        XCTAssertTrue((0...9).contains(left),"Freed slots were used for the new puzzle (\(left) left)")
-    }
-    /// Closing the run-out card asks for notification permission once and
-    /// schedules one local notification for when eight puzzles are free again.
-    @MainActor func testRefillNotificationWhenEightPuzzlesReturn() throws {
-        continueAfterFailure=false
-        let springboard=XCUIApplication(bundleIdentifier:"com.apple.springboard")
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--notification-testing","--allowance-used=10","--allowance-age=3565","--premium-preview","--board=6x6","--reduced-motion"]
-        app.launch();openRunOutPremium(app)
-        app.buttons["subscription-not-now"].tap()
-        let allow=springboard.buttons["Allow"]
-        if allow.waitForExistence(timeout:8) {allow.tap()}
-        let scheduled=XCTNSPredicateExpectation(predicate:NSPredicate(format:"NOT value CONTAINS %@","refillAt:0,"),object:app.otherElements["puzzle-status"])
-        XCTAssertEqual(XCTWaiter.wait(for:[scheduled],timeout:10),.completed,"The 8-puzzle refill is scheduled")
-        let refill=Double(puzzleValues(app)["refillAt"] ?? "0") ?? 0
-        XCTAssertGreaterThan(refill,Date().timeIntervalSince1970);XCTAssertLessThan(refill,Date().timeIntervalSince1970+120)
-        XCUIDevice.shared.press(.home)
-        let banner=springboard.descendants(matching:.any).matching(NSPredicate(format:"label CONTAINS %@","8 more puzzles are ready")).firstMatch
-        XCTAssertTrue(banner.waitForExistence(timeout:90),"The notification arrives once eight puzzles are free")
-        let shot=XCTAttachment(screenshot:XCUIScreen.main.screenshot());shot.name="Refill notification";shot.lifetime = .keepAlways;add(shot)
-        banner.tap()
-        XCTAssertTrue(app.wait(for:.runningForeground,timeout:10))
-        puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["waiting"],"0","Returning with free puzzles continues play")
-    }
-    /// A deal puzzle: the card explains it, the board shows the deal badge, and
-    /// solving it opens the half-price plans; closing continues to the next puzzle.
-    @MainActor func testDealPuzzleWinUnlocksHalfPricePlans() throws {
-        continueAfterFailure=false
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--deal-eligible","--deal-now","--premium-preview","--board=6x6","--puzzle-mate=1","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        let intro=app.descendants(matching:.any)["deal-intro"]
-        XCTAssertTrue(intro.waitForExistence(timeout:10),"The deal card follows the first-time instructions")
-        XCTAssertEqual(app.staticTexts["deal-intro-message"].label,"Solve this harder puzzle to unlock 50% off CloudChess Premium for a whole year.")
-        XCTAssertFalse(app.buttons["square-a1"].exists,"The card blocks the board")
-        let card=XCTAttachment(screenshot:app.screenshot());card.name="Deal puzzle card";card.lifetime = .keepAlways;add(card)
-        app.buttons["deal-intro-begin"].tap()
-        XCTAssertTrue(app.descendants(matching:.any)["deal-badge"].waitForExistence(timeout:5))
-        XCTAssertEqual(puzzleValues(app)["deal"],"1");XCTAssertEqual(puzzleValues(app)["dealIntro"],"0")
-        let badge=XCTAttachment(screenshot:app.screenshot());badge.name="Deal puzzle on the board";badge.lifetime = .keepAlways;add(badge)
-        // Relaunching mid-puzzle keeps the deal but never repeats its card.
-        app.terminate();app.launchArguments=["--uitesting","--monetization-testing","--deal-eligible","--preserve-allowance","--preserve-coach","--premium-preview","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        XCTAssertEqual(puzzleValues(app)["deal"],"1");XCTAssertFalse(intro.exists)
-        puzzleMove(app,puzzleValues(app)["next"]!)
-        let panel=app.descendants(matching:.any)["subscription-panel"]
-        XCTAssertTrue(panel.waitForExistence(timeout:40))
-        XCTAssertEqual(puzzleValues(app)["premium"],"dealWon");XCTAssertEqual(puzzleValues(app)["dealWon"],"1")
-        XCTAssertTrue(app.staticTexts["You unlocked 50% off!"].exists)
-        XCTAssertEqual(app.buttons["subscription-buy"].label,"Claim 50% off")
-        XCTAssertEqual(app.staticTexts["subscription-terms"].label,"$29.99 for the first year, then $59.99 per year. Auto-renews until canceled.")
-        Thread.sleep(forTimeInterval:0.8)
-        let won=XCTAttachment(screenshot:app.screenshot());won.name="Deal won";won.lifetime = .keepAlways;add(won)
-        app.buttons["subscription-not-now"].tap()
-        let next=XCTNSPredicateExpectation(predicate:NSPredicate(format:"value CONTAINS %@ AND value CONTAINS %@","deal:0,","ready:1,"),object:app.otherElements["puzzle-status"])
-        XCTAssertEqual(XCTWaiter.wait(for:[next],timeout:60),.completed,"Not now continues to an ordinary puzzle")
-        dismissInstructions(app)
-        XCTAssertFalse(app.descendants(matching:.any)["deal-badge"].exists)
-        app.buttons["Settings"].tap()
-        XCTAssertTrue(app.buttons["Claim 50% off Premium"].waitForExistence(timeout:5),"The won deal stays claimable from Settings")
-    }
-    /// Skipping a deal puzzle forfeits its deal (and says so first).
-    @MainActor func testDealPuzzleSkipForfeitsDeal() throws {
-        continueAfterFailure=false
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--deal-eligible","--deal-now","--premium-preview","--board=6x6","--puzzle-mate=2","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        XCTAssertTrue(app.buttons["deal-intro-begin"].waitForExistence(timeout:10));app.buttons["deal-intro-begin"].tap()
-        app.buttons["Skip puzzle"].tap()
-        XCTAssertEqual(app.staticTexts["skip-cost"].label,"Skipping counts as a miss and gives up this puzzle’s 50% deal.")
-        app.buttons["confirm-action"].tap()
-        let next=XCTNSPredicateExpectation(predicate:NSPredicate(format:"value CONTAINS %@ AND value CONTAINS %@","deal:0,","ready:1,"),object:app.otherElements["puzzle-status"])
-        XCTAssertEqual(XCTWaiter.wait(for:[next],timeout:60),.completed)
-        XCTAssertEqual(puzzleValues(app)["dealWon"],"0");XCTAssertNotEqual(puzzleValues(app)["premium"],"dealWon")
-    }
-    /// Approval video (opt-in: CC_FEATURE_TOUR=1): full motion, natural pauses.
-    /// A deal puzzle is solved (Elo HUD, deal card, badge, won offer), then the
-    /// tenth free puzzle is skipped to reach the run-out card and the wait.
-    @MainActor func testFeatureTourRecording() throws {
-        guard ProcessInfo.processInfo.environment["CC_FEATURE_TOUR"]=="1" else {throw XCTSkip("Set CC_FEATURE_TOUR=1 to record the feature tour")}
-        continueAfterFailure=false
-        let app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=8","--deal-eligible","--deal-now","--premium-preview","--board=6x6","--puzzle-mate=1","--best-elo=1240"]
-        app.launch();puzzleReady(app,timeout:90)
-        let intro=app.buttons["deal-intro-begin"];XCTAssertTrue(intro.waitForExistence(timeout:10))
-        Thread.sleep(forTimeInterval:4);intro.tap();Thread.sleep(forTimeInterval:3)
-        puzzleMove(app,puzzleValues(app)["next"]!)
-        let panel=app.descendants(matching:.any)["subscription-panel"];XCTAssertTrue(panel.waitForExistence(timeout:40))
-        Thread.sleep(forTimeInterval:3);app.buttons["subscription-plan-monthly"].tap();Thread.sleep(forTimeInterval:3)
-        app.buttons["subscription-not-now"].tap()
-        let next=XCTNSPredicateExpectation(predicate:NSPredicate(format:"value CONTAINS %@ AND value CONTAINS %@","deal:0,","ready:1,"),object:app.otherElements["puzzle-status"])
-        XCTAssertEqual(XCTWaiter.wait(for:[next],timeout:60),.completed);dismissInstructions(app)
-        Thread.sleep(forTimeInterval:3)
-        app.buttons["Skip puzzle"].tap();Thread.sleep(forTimeInterval:2);app.buttons["confirm-action"].tap()
-        XCTAssertTrue(panel.waitForExistence(timeout:40));XCTAssertEqual(puzzleValues(app)["premium"],"runOut")
-        Thread.sleep(forTimeInterval:4);app.buttons["subscription-not-now"].tap()
-        XCTAssertTrue(app.buttons["waiting-next-free"].waitForExistence(timeout:5));Thread.sleep(forTimeInterval:4)
-        app.buttons["Settings"].tap();Thread.sleep(forTimeInterval:2)
-        app.buttons["Claim 50% off Premium"].tap();Thread.sleep(forTimeInterval:3)
-    }
-    /// Approval gallery (opt-in: CC_FEATURE_TOUR=1): every new or changed 2.2 screen as a named screenshot.
+    /// Approval gallery (opt-in: CC_FEATURE_TOUR=1): the paid 2.2 screens as named screenshots.
     @MainActor func testApprovalGallery() throws {
         guard ProcessInfo.processInfo.environment["CC_FEATURE_TOUR"]=="1" else {throw XCTSkip("Set CC_FEATURE_TOUR=1 to capture the approval gallery")}
         continueAfterFailure=false
-        func shot(_ app:XCUIApplication,_ name:String) {Thread.sleep(forTimeInterval:0.9);let a=XTCAttach(app.screenshot(),name);add(a)}
-        var app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--premium-preview","--board=6x6","--puzzle-mate=2","--best-elo=1240","--reduced-motion"]
+        func shot(_ app:XCUIApplication,_ name:String) {Thread.sleep(forTimeInterval:0.9);add(XTCAttach(app.screenshot(),name))}
+        let app=XCUIApplication();app.launchArguments=["--uitesting","--board=6x6","--puzzle-mate=2","--best-elo=1240","--reduced-motion"]
         app.launch();puzzleReady(app,timeout:90)
         shot(app,"01-elo-hud")
-        app.buttons["Settings"].tap();XCTAssertTrue(app.buttons["Go Premium"].waitForExistence(timeout:5))
-        XCTAssertFalse(app.buttons["Ad privacy choices"].exists)
+        app.buttons["Settings"].tap();XCTAssertTrue(app.buttons["Privacy & support"].waitForExistence(timeout:5))
         shot(app,"02-settings")
-        app.buttons["Go Premium"].tap();XCTAssertTrue(app.descendants(matching:.any)["subscription-panel"].waitForExistence(timeout:10))
-        shot(app,"03-premium-from-settings")
-        app.buttons["Close cloudchess premium"].tap()
-        app.buttons["Hint"].tap()
-        if app.descendants(matching:.any)["confirmation-panel"].waitForExistence(timeout:10) {shot(app,"04-hint-card");app.buttons["cancel-action"].tap()}
-        app.buttons["Skip puzzle"].tap();XCTAssertTrue(app.staticTexts["skip-cost"].waitForExistence(timeout:5))
-        shot(app,"05-skip-card");app.buttons["cancel-action"].tap()
-        app.terminate()
-        app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--premium-preview","--board=6x6","--reduced-motion"]
-        app.launch();openRunOutPremium(app);shot(app,"06-run-out-card")
-        app.buttons["subscription-not-now"].tap();XCTAssertTrue(app.buttons["waiting-next-free"].waitForExistence(timeout:5))
-        shot(app,"07-waiting")
-        app.terminate()
-        app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=9","--premium-preview","--board=6x6","--puzzle-mate=0","--reduced-motion"]
-        app.launch();puzzleReady(app,timeout:90)
-        app.buttons["Skip puzzle"].tap();app.buttons["confirm-action"].tap()
-        XCTAssertTrue(app.descendants(matching:.any)["subscription-panel"].waitForExistence(timeout:40));app.buttons["subscription-not-now"].tap()
-        XCTAssertTrue(app.buttons["waiting-next-free"].waitForExistence(timeout:5))
-        XCTAssertFalse(app.descendants(matching:.any)["material-bar"].exists && app.descendants(matching:.any)["material-bar"].isHittable)
-        shot(app,"08-waiting-improvement")
-        app.terminate()
-        app=XCUIApplication();app.launchArguments=["--uitesting","--monetization-testing","--allowance-used=10","--deal-won","--premium-preview","--reduced-motion"]
-        app.launch();openRunOutPremium(app);XCTAssertTrue(app.descendants(matching:.any)["subscription-deal-banner"].exists)
-        shot(app,"09-run-out-with-deal")
+        app.buttons["Privacy & support"].tap()
+        app.buttons["legal-support"].tap();Thread.sleep(forTimeInterval:0.6)
+        for _ in 0..<3 {app.scrollViews.firstMatch.swipeUp()}
+        shot(app,"03-support-paid")
+        app.buttons["legal-back"].tap();app.buttons["legal-privacy"].tap();Thread.sleep(forTimeInterval:0.6)
+        shot(app,"04-privacy")
     }
     private func XTCAttach(_ screenshot:XCUIScreenshot,_ name:String)->XCTAttachment {
         let a=XCTAttachment(screenshot:screenshot);a.name=name;a.lifetime = .keepAlways;return a
@@ -1143,21 +867,6 @@ final class CloudChessUITests:XCTestCase {
         XCTAssertEqual(next["guided"],"0");XCTAssertEqual(next["arrow"],"");XCTAssertEqual(next["hearts"],"3")
         XCTAssertEqual(next["score"],score,"A guided solve earns nothing");XCTAssertEqual(next["completed"],failed["completed"],"…and records nothing new")
     }
-    /// Premium shows when the active plan renews (or ends). StoreKit is replaced by a DEBUG fixture.
-    @MainActor func testPremiumShowsRenewalDate() throws {
-        continueAfterFailure=false
-        for (fixture,expected) in [("yearly-renews","Your yearly plan renews on "),("monthly-ends","Your monthly plan ends on "),("yearly-trial","Your free trial ends on ")] {
-            let app=XCUIApplication();app.launchArguments=["--uitesting","--reduced-motion","--premium-renewal=\(fixture)"];app.launch();puzzleReady(app)
-            app.buttons["Settings"].tap();XCTAssertTrue(app.buttons["Premium"].waitForExistence(timeout:5));app.buttons["Premium"].tap()
-            let text=app.staticTexts["subscription-renewal"];XCTAssertTrue(text.waitForExistence(timeout:15))
-            XCTAssertTrue(text.label.hasPrefix(expected),text.label)
-            XCTAssertTrue(app.descendants(matching:.any)["subscription-active"].exists)
-            let shot=XCTAttachment(screenshot:app.screenshot());shot.name="Premium \(fixture)";shot.lifetime = .keepAlways;add(shot)
-            app.terminate()
-        }
-    }
-    /// The board (and the crowns standing on it) fits between the measured header
-    /// and the bottom controls on every shape, for both puzzle titles.
     func testHUDNeverOverlapsBoard() throws {
         continueAfterFailure=false
         for (shape,mate) in [("4x8",2),("4x8",0),("8x8",0),("8x4",2),("6x6",0),("5x7",3),("7x5",0)] {

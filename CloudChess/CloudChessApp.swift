@@ -8,7 +8,6 @@ import SceneKit
 /// Challenge instructions are the only prose in the play scene.
 struct CloudChessView:View {
     @StateObject private var game=GameModel()
-    @ObservedObject private var subscription=SubscriptionStore.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -30,7 +29,7 @@ struct CloudChessView:View {
     /// Pale ink for the few HUD glyphs drawn directly on the sky; cards and
     /// popups keep the global ink on their white chrome.
     private var hudInk:Color {game.night ? Color(red:0.93,green:0.96,blue:1):ink}
-    private var modalVisible:Bool {game.showSubscription || game.showDealIntro || settings || showingProfile || showingLegal || game.showInfo || game.showSkip || game.showHint || game.showNoWin || game.showFailure || !game.promotion.isEmpty || game.phase=="error"}
+    private var modalVisible:Bool {settings || showingProfile || showingLegal || game.showInfo || game.showSkip || game.showHint || game.showNoWin || game.showFailure || !game.promotion.isEmpty || game.phase=="error"}
     private var sceneryPaused:Bool {modalVisible}
     /// DEBUG tutorial-art captures show only the board (and its material bar).
     private var captureHUD:Double {
@@ -72,7 +71,7 @@ struct CloudChessView:View {
                             .accessibilityHidden(game.evaluationPending)
                             .frame(maxWidth:340).padding(.horizontal,24).padding(.bottom,16).allowsHitTesting(false)
                     }
-                    if game.showsMaterialBar,!game.showInfo,!game.presentingReward,!game.waitingForAccess {
+                    if game.showsMaterialBar,!game.showInfo,!game.presentingReward {
                         MaterialBar(pieceTheme:game.displayedPieces,balance:game.materialBalance,start:game.startingMaterial,solverWhite:game.solverWhite,reducedMotion:reduceMotion || !game.motion)
                             .frame(maxWidth:340)
                             .onGeometryChange(for:CGFloat.self,of:{$0.frame(in:.global).minY}){barTop=$0;updateHUDEdges()}
@@ -147,13 +146,6 @@ struct CloudChessView:View {
                 if game.showSkip || game.showHint {confirmationPanel.zIndex(15)}
                 if game.showNoWin {noWinPanel.zIndex(15)}
                 if game.showFailure {failurePanel.zIndex(14)}
-                if game.showDealIntro && !game.showSubscription {
-                    DealPuzzleIntro(busy:game.busy,begin:{game.beginDealPuzzle()}).zIndex(16)
-                }
-                if game.showSubscription {
-                    UnlimitedPuzzlePanel(store:subscription,reason:game.premiumReason,close:{game.closeSubscription()}).zIndex(20)
-                }
-                if game.waitingForAccess && !game.showSubscription {waitingControl.zIndex(4)}
                 }.accessibilityHidden(game.presentingReward).allowsHitTesting(!game.presentingReward)
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--uitesting") {
@@ -168,29 +160,13 @@ struct CloudChessView:View {
         .task{game.configureMotion(reduced:reduceMotion);game.configureNight(animated:false);await game.start()}
         // Switching between cards remains one overlay transaction and one save.
         .onChange(of:modalVisible || game.replayActive){_,_ in updateOverlay()}
-        .onChange(of:scenePhase){_,phase in game.setActive(phase == .active);if phase == .active {Task{await subscription.refreshEntitlements()}};if phase == .background {settings=false;showingProfile=false;showingLegal=false;game.showSkip=false;game.showHint=false;game.showNoWin=false;game.promotion=[];game.didEnterBackground()};if phase != .active {game.world.onCancelDrag?()};if phase == .background,ProfileAnalysisFeature.enabled {Task{await OnDeviceProfiles.shared.pause()}}}
+        .onChange(of:scenePhase){_,phase in game.setActive(phase == .active);if phase == .background {settings=false;showingProfile=false;showingLegal=false;game.showSkip=false;game.showHint=false;game.showNoWin=false;game.promotion=[];game.didEnterBackground()};if phase != .active {game.world.onCancelDrag?()};if phase == .background,ProfileAnalysisFeature.enabled {Task{await OnDeviceProfiles.shared.pause()}}}
         .onChange(of:game.motion){_,_ in game.configureMotion(reduced:reduceMotion)}
-        .onChange(of:subscription.unlimited){_,unlimited in if unlimited && game.waitingForAccess && !game.showSubscription {Task{await game.continueWithAccess()}}}
         .onChange(of:reduceMotion){_,_ in game.configureMotion(reduced:reduceMotion)}
     }
     private func updateOverlay() {
         game.world.onCancelDrag?()
         game.setOverlay(modalVisible || game.replayActive)
-    }
-    /// Free puzzles used up: the refill time (opening Premium on tap), then
-    /// "Continue playing" once one is free; GameModel also continues by itself.
-    private var waitingControl:some View {
-        VStack {
-            Spacer()
-            TimelineView(.periodic(from:.now,by:1)) {_ in
-                if let next=subscription.nextAvailable {
-                    Button {game.showRunOut()} label:{Label("Next free puzzle at \(next.formatted(date:.omitted,time:.shortened))",systemImage:"hourglass")}
-                        .buttonStyle(CloudActionStyle()).accessibilityIdentifier("waiting-next-free")
-                } else {
-                    Button("Continue playing") {Task{await game.continueWithAccess()}}.buttonStyle(CloudActionStyle()).accessibilityIdentifier("continue-playing")
-                }
-            }.padding(.horizontal,32).padding(.bottom,90)
-        }
     }
     private var replayControls:some View {
         VStack {
@@ -264,11 +240,6 @@ struct CloudChessView:View {
                         .contentShape(Rectangle())
                 }.accessibilityLabel("Challenge information").disabled(game.busy)
             }
-            if game.dealPuzzle,game.coach.session?.recorded==false {
-                Label("50% off deal",systemImage:"tag.fill").font(.system(size:13,weight:.bold,design:.rounded)).foregroundStyle(.white)
-                    .padding(.horizontal,10).padding(.vertical,4).background(Color(red:0.85,green:0.38,blue:0.17),in:Capsule())
-                    .padding(.top,-4).accessibilityIdentifier("deal-badge")
-            }
             if game.challengeKind == .tactics,let p=game.puzzle {
                 HStack(spacing:7) {ForEach(0..<p.solverMoves,id:\.self) {i in
                     Circle().fill(ink.opacity(i<game.movesUsed ? 0.78:0.16)).frame(width:7,height:7)
@@ -316,7 +287,6 @@ struct CloudChessView:View {
     private var settingsPanel:some View {
         CloudPopup(title:"Settings",symbol:"slider.horizontal.3",dismiss:{settings=false}) {
             VStack(spacing:10) {
-                menuRow(subscription.unlimited ? "Premium":(subscription.dealActive ? "Claim 50% off Premium":"Go Premium"),symbol:subscription.dealActive ? "tag.fill":"cloud.fill") {settings=false;game.openPremium()}
                 if ProfileAnalysisFeature.enabled {menuRow("Profile analysis",symbol:"person.crop.circle") {settings=false;showingProfile=true}}
                 menuRow("Privacy & support",symbol:"hand.raised") {settings=false;showingLegal=true}
                 Divider().padding(.vertical,4)
@@ -397,7 +367,7 @@ struct CloudChessView:View {
         let title=skip ? "Skip this puzzle?":game.hintTitle
         return CloudPopup(title:title,symbol:skip ? "forward.end":"lightbulb",dismiss:cancelConfirmation) {
             if skip {
-                Text(game.dealPuzzle ? "Skipping counts as a miss and gives up this puzzle’s 50% deal.":"Skipping counts as a miss, so your next puzzles get a little easier.").font(.body).foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("skip-cost")
+                Text("Skipping counts as a miss, so your next puzzles get a little easier.").font(.body).foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("skip-cost")
             } else {
                 HintCostGraphic(reduced:reduceMotion || !game.motion)
             }

@@ -10,7 +10,6 @@ import CryptoKit
 ///   learners <bank> <out>                 synthetic learners: fast-correct, improving, fixed strength,
 ///                                         struggling; success/failure counterfactual; long-session breadth
 ///   breadth  <bank> <out>                 uniform shape/family draw and stratum reachability
-///   deal     <bank> <out>                 deal-puzzle difficulty, frozen draw and schedule
 ///   bot      <bank> <out> <tier> <spec> <seed> <attempts> <probe> <fairy> <variants>
 ///                                         coach-in-the-loop learner whose every answer is a real
 ///                                         bounded-search bot game against the shipping adaptive defender
@@ -92,7 +91,7 @@ import CryptoKit
             let picks=coach.candidates(bank)
             guard let p=picks.first else{check(false,"\(name) seed \(seed): empty candidates at attempt \(attempt)");break}
             let level=coach.challengeLevel(.tactics),targetRating=coach.targetRating(for:.tactics),target=coach.target
-            let review=coach.reviews.contains{$0.puzzle.id==p.id},deal=coach.dealPending==true
+            let review=coach.reviews.contains{$0.puzzle.id==p.id},deal=false
             let recency = !p.repeatKeys.isDisjoint(with:coach.recencyPuzzleKeys)
             let mismatch = !(coach.focusedSelection?.matches(p) ?? false)
             let retired=coach.retired(p),predicted=coach.probability(p,level:level)
@@ -100,7 +99,6 @@ import CryptoKit
             let sourceRepeat=presentedSources.contains(p.source),mirrored=sourceRepeat && !presentedIDs.contains(p.id)
             coach.begin(p)
             coach.session?.id="\(name)-\(seed)-\(attempt)"
-            if deals {coach.noteDelivered(free:true,offerAvailable:true)}
             let session=coach.session!
             let result=answer(attempt,p,session,&rng)
             coach.session?.elapsed=result.elapsed
@@ -161,7 +159,6 @@ import CryptoKit
         case "score":try scoreSweep()
         case "learners":try learners()
         case "breadth":try breadth()
-        case "deal":try dealChecks()
         case "bot":try botLearner(Array(args.dropFirst(4)))
         default:print("unknown mode \(args[1])");exit(2)
         }
@@ -421,121 +418,6 @@ import CryptoKit
             check(!starved.isEmpty && starved.allSatisfy{k.focusedSelection!.matches($0)},"\(x)x\(y) mate=\(mate): a fully retired stratum must still serve inside the draw")
         }}}
         try writeSummary("breadth",["draws":draws,"strataCounts":counts,"shapeCounts":shapes,"chiSquareShapes":chi25,"chiSquareStrata":chi50,"alternations":alternations,"reachability":reach])
-    }
-
-    // MARK: 5. Deal puzzles
-    static func dealChecks() throws {
-        var summary:[String:Any]=[:]
-        // (a) Same coach state with and without dealPending.
-        var states:[(String,AdaptivePuzzleCoach)]=[]
-        for t in [800.0,1200,1600,2000] {for seed in 0..<2 {
-            _ = simulate("deal-states-\(Int(t))",seed:seed+10,attempts:240,strength:{_ in t},answer:logistic({_ in t}),snapshot:{a,c in if a%3==0 {states.append(("fixed-\(Int(t))",c))}})
-        }}
-        _ = simulate("deal-states-fast",seed:10,attempts:240,answer:fastCorrect,snapshot:{a,c in if a%3==0 {states.append(("fast-correct",c))}})
-        _ = simulate("deal-states-improving",seed:10,attempts:480,strength:{700+1700*Double($0)/479},answer:logistic({700+1700*Double($0)/479}),snapshot:{a,c in if a%3==0 {states.append(("improving",c))}})
-        var rows:[[String:Any]]=[],harder:[Double]=[],headroom:[Double]=[],notHarder=0,easier=0,comparable=0,reviewsBypassed=0
-        var gateOrdinaryForDeal=0,gateTests=0,gateDealForOrdinary=0
-        for (name,state) in states {
-            var ordinary=state,deal=state;ordinary.dealPending=nil;deal.dealPending=true
-            let a=ordinary.candidates(bank),b=deal.candidates(bank)
-            guard let pa=a.first,let pb=b.first else{check(false,"deal comparison must have candidates");continue}
-            check(ordinary.focusedSelection==deal.focusedSelection,"deal and ordinary selection must share the frozen draw")
-            check(deal.focusedSelection!.matches(pb),"deal pick must lie inside the frozen shape/family draw")
-            let aReview=ordinary.reviews.contains{$0.puzzle.id==pa.id},bReview=deal.reviews.contains{$0.puzzle.id==pb.id}
-            check(!bReview,"a deal selection must never insert a review")
-            if aReview {reviewsBypassed+=1}
-            let levelA=ordinary.challengeLevel(.tactics),levelB=deal.challengeLevel(.tactics)
-            check(levelA==levelB,"deal must not change the level")
-            let tA=ordinary.targetRating(for:.tactics),tB=deal.targetRating(for:.tactics)
-            check(deal.target==AdaptivePuzzleCoach.dealTarget,"deal target must be \(AdaptivePuzzleCoach.dealTarget)")
-            check(tB>tA || tA>=3000,"deal target rating \(tB) must exceed the ordinary \(tA)")
-            let probA=ordinary.probability(pa,level:levelA),probB=deal.probability(pb,level:levelB)
-            var beganA=ordinary,beganB=deal;beganA.begin(pa);beganB.begin(pb)
-            check(beganB.session?.deal==true && beganB.dealPending==nil,"begin must mark the deal session and clear dealPending")
-            check(beganA.session?.deal==nil,"an ordinary begin must not mark a deal")
-            check((beganB.session?.defenseStrength ?? 0)>=(beganA.session?.defenseStrength ?? 1)-1e-9,"a deal's frozen defender must be at least as strong")
-            let k=stratum(pa),room=ceiling[k]!-pa.rating
-            if !aReview {
-                comparable+=1
-                let d=pb.rating-pa.rating
-                if d < -25 {easier+=1};if d<=0 {notHarder+=1}
-                harder.append(d);if room>=200 {headroom.append(d)}
-            }
-            // PreparedChallengeGate is target-agnostic: an ordinary-prepared puzzle passes for a deal turn.
-            if !aReview,!(deal.reviewSlot && deal.reviews.contains{deal.eligibleReview($0)}) {
-                gateTests+=1
-                if PreparedChallengeGate.revalidate(pa,ability:levelA,age:30,coach:deal,excluded:nil,instruction:nil,parent:pa) != nil {gateOrdinaryForDeal+=1}
-                if PreparedChallengeGate.revalidate(pb,ability:levelB,age:30,coach:ordinary,excluded:nil,instruction:nil,parent:pb) != nil {gateDealForOrdinary+=1}
-            }
-            rows.append(["state":name,"total":state.total,"level":levelA,"ordinaryTarget":ordinary.target,"ordinaryTargetRating":tA,"dealTargetRating":tB,"ordinary":pa.rating,"deal":pb.rating,
-                         "stratum":k,"ceiling":ceiling[k]!,"ordinaryReview":aReview,"ordinaryPredicted":probA,"dealPredicted":probB,
-                         "ordinaryDefense":beganA.session?.defenseStrength ?? NSNull(),"dealDefense":beganB.session?.defenseStrength ?? NSNull()])
-        }
-        let nonCeiling=rows.filter{!($0["ordinaryReview"] as! Bool) && ($0["ceiling"] as! Double)-($0["ordinary"] as! Double)>=200}
-        summary["sameState"]=["states":rows.count,"comparable":comparable,"meanDiff":mean(harder),"medianDiff":median(harder),"p10Diff":quantile(harder,0.1),"p90Diff":quantile(harder,0.9),
-                              "notHarder":notHarder,"easierBy25":easier,"withHeadroom":headroom.count,"medianDiffWithHeadroom":median(headroom),"meanDiffWithHeadroom":mean(headroom),
-                              "meanOrdinaryPredicted":mean(nonCeiling.map{$0["ordinaryPredicted"] as! Double}),"meanDealPredicted":mean(nonCeiling.map{$0["dealPredicted"] as! Double}),
-                              "reviewsBypassed":reviewsBypassed,"meanOrdinaryDefense":mean(rows.map{$0["ordinaryDefense"] as? Double ?? .nan}),"meanDealDefense":mean(rows.map{$0["dealDefense"] as? Double ?? .nan}),"rows":rows]
-        check(Double(easier)<=0.05*Double(comparable),"deal picks may be >25 easier than the ordinary pick in at most 5% of states (\(easier)/\(comparable))")
-        check(median(headroom)>=100,"with ≥200 headroom below the stratum ceiling the median deal pick must be ≥100 harder (\(median(headroom)))")
-        check(mean(nonCeiling.map{$0["dealPredicted"] as! Double})<=mean(nonCeiling.map{$0["ordinaryPredicted"] as! Double})-0.15,"deal picks must have a predicted success at least 0.15 lower")
-        summary["gate"]=["tests":gateTests,"ordinaryPreparedAcceptedForDeal":gateOrdinaryForDeal,"dealPreparedAcceptedForOrdinary":gateDealForOrdinary]
-        if gateOrdinaryForDeal>0 {warn("PreparedChallengeGate accepted \(gateOrdinaryForDeal)/\(gateTests) ordinary-difficulty prepared puzzles for a pending deal turn (and \(gateDealForOrdinary)/\(gateTests) deal-difficulty ones for an ordinary turn): the gate never checks the deal target, so deal difficulty relies on dealPending being set before preparation starts")}
-
-        // (b) Schedule over a long free session: one deal every 10–15 delivered puzzles.
-        let (freeRun,freeCoach)=simulate("deal-free",seed:3,attempts:3000,deals:true,strength:{_ in 1400},answer:logistic({_ in 1400}))
-        let dealIdx=freeRun.indices.filter{freeRun[$0].deal}
-        let gaps=zip(dealIdx.dropFirst(),dealIdx).map{$0-$1}
-        var gapHistogram:[String:Int]=[:];for g in gaps {gapHistogram["\(g)",default:0]+=1}
-        check(dealIdx.first.map{$0+1>=10 && $0+1<=15} ?? false,"the first deal must be the 10th–15th delivered puzzle (\(dealIdx.first.map{$0+1} ?? -1))")
-        check(!gaps.isEmpty && gaps.allSatisfy{$0>=10 && $0<=15},"deals must be 10–15 deliveries apart (\(Set(gaps).sorted()))")
-        check((10...15).allSatisfy{gapHistogram["\($0)"] ?? 0>0},"every cycle length 10…15 must occur (\(gapHistogram))")
-        check(freeRun.filter(\.deal).allSatisfy{$0.review==false},"deal deliveries never carry a review")
-        let ds=freeRun.filter(\.deal),os=freeRun.filter{!$0.deal}
-        summary["freeSchedule"]=["deliveries":freeRun.count,"deals":dealIdx.count,"firstDeal":dealIdx.first.map{$0+1} ?? NSNull(),"gapHistogram":gapHistogram,"meanGap":mean(gaps.map(Double.init)),
-                                 "dealClean":mean(ds.map{$0.clean ? 1.0:0.0}),"ordinaryClean":mean(os.map{$0.clean ? 1.0:0.0}),"dealSolved":mean(ds.map{$0.solved ? 1.0:0.0}),"ordinarySolved":mean(os.map{$0.solved ? 1.0:0.0}),
-                                 "dealMeanRating":mean(ds.map(\.rating)),"ordinaryMeanRating":mean(os.map(\.rating)),"dealMeanScoreDelta":mean(ds.map(\.scoreDelta)),"ordinaryMeanScoreDelta":mean(os.map(\.scoreDelta)),
-                                 "dealMeanPredicted":mean(ds.map(\.predicted)),"ordinaryMeanPredicted":mean(os.map(\.predicted)),"dealMeanDefense":mean(ds.map(\.defense)),"ordinaryMeanDefense":mean(os.map(\.defense)),
-                                 "finalSchedule":["count":freeCoach.dealSchedule?.count ?? -1,"due":freeCoach.dealSchedule?.due ?? -1]]
-        check(mean(ds.map{$0.clean ? 1.0:0.0})<mean(os.map{$0.clean ? 1.0:0.0})-0.10,"a 1400-strength free learner must solve deal puzzles clearly less often than ordinary ones")
-        try write(freeRun,"deal-free.jsonl")
-
-        // Premium (free=false): never a deal, the count never advances.
-        let (paid,paidCoach)=simulate("deal-premium",seed:4,attempts:400,strength:{_ in 1400},answer:logistic({_ in 1400}),snapshot:nil)
-        _ = paid
-        var premium=AdaptivePuzzleCoach();premium.sequence=99;var premiumDeals=0
-        for i in 0..<400 {
-            let p=premium.candidates(bank).first!;if premium.dealPending==true {premiumDeals+=1}
-            premium.begin(p);premium.session?.id="premium-\(i)";premium.noteDelivered(free:false,offerAvailable:true);_ = premium.finish(now:0)
-        }
-        check(premiumDeals==0 && premium.dealPending==nil && (premium.dealSchedule?.count ?? 0)==0,"premium players never get a deal and never advance the cycle (\(premiumDeals), count \(premium.dealSchedule?.count ?? -1))")
-        _ = paidCoach
-        // Free but the offer unavailable: no deal; once available exactly one deal follows, then a normal cycle.
-        var gated=AdaptivePuzzleCoach();gated.sequence=5;var gatedDeals:[Int]=[]
-        for i in 0..<70 {
-            let p=gated.candidates(bank).first!;if gated.dealPending==true {gatedDeals.append(i)}
-            gated.begin(p);gated.session?.id="gated-\(i)";gated.noteDelivered(free:true,offerAvailable:i>=40);_ = gated.finish(now:0)
-        }
-        check(gatedDeals.first==41,"with the offer unavailable no deal may fire; the first delivery after it becomes available schedules one (deals at \(gatedDeals))")
-        check(gatedDeals.count>=2 && gatedDeals[1]-gatedDeals[0]>=10 && gatedDeals[1]-gatedDeals[0]<=15,"after a delayed deal the next cycle is again 10–15 (deals at \(gatedDeals))")
-        // Idempotent per session.
-        var idem=AdaptivePuzzleCoach();idem.sequence=6;idem.begin(idem.candidates(bank).first!);idem.session?.id="idem"
-        idem.noteDelivered(free:true,offerAvailable:true);idem.noteDelivered(free:true,offerAvailable:true);idem.noteDelivered(free:true,offerAvailable:true)
-        check(idem.dealSchedule?.count==1,"repeated noteDelivered for one session counts once (\(idem.dealSchedule?.count ?? -1))")
-        // Edge: Premium bought while a deal is pending. The schedule only recomputes at the next delivery.
-        var edge=AdaptivePuzzleCoach();edge.sequence=8;var guardPending=0
-        for i in 0..<20 where edge.dealPending != true {
-            edge.begin(edge.candidates(bank).first!);edge.session?.id="edge-\(i)";edge.noteDelivered(free:true,offerAvailable:true);_ = edge.finish(now:0);guardPending=i
-        }
-        let pendingBefore=edge.dealPending==true
-        edge.noteDelivered(free:false,offerAvailable:false)   // same session: ignored
-        let pendingAfterPurchase=edge.dealPending==true
-        edge.begin(edge.candidates(bank).first!);edge.session?.id="edge-after"
-        let premiumGotDeal=edge.session?.deal==true
-        summary["edgeCases"]=["pendingBeforePurchase":pendingBefore,"pendingAfterSameSessionPremiumCall":pendingAfterPurchase,"nextSessionMarkedDealAfterPurchase":premiumGotDeal,"deliveriesBeforePending":guardPending+1,
-                              "gatedDeals":gatedDeals,"premiumDeals":premiumDeals]
-        if pendingBefore && pendingAfterPurchase && premiumGotDeal {warn("dealPending survives a Premium purchase made after it was scheduled: noteDelivered ignores a repeat call for the same session, so the next puzzle is still selected at the 0.40 deal target and marked session.deal=true unless GameModel clears dealPending on purchase")}
-        try writeSummary("deal",summary)
     }
 
     // MARK: 1+3. Coach-in-the-loop bot learner

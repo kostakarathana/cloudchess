@@ -8,8 +8,7 @@ Claims checked (owner request, December 2026):
   3. Puzzles get continuously harder with success and ease with failure; a
      fixed-strength learner converges near its strength.
   4. A higher score makes puzzles harder with ability held fixed.
-  5. Deal puzzles are harder, stay inside the frozen draw, and are scheduled once
-     every 10-15 delivered puzzles for free players with an available offer.
+(2.2 removed deal puzzles; their former claim 5 is gone with them.)
 
 Builds the native objects, the exact-prover and bot command-line oracles and
 scripts/test_difficulty_verification.swift (against the real coach sources)
@@ -87,7 +86,7 @@ std::cout<<std::string((const char*)output.bytes,output.length)<<std::endl;
         with (OUT/'arena.log').open('w') as log:r=subprocess.run(cmd,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
         return 'arena',r.returncode,time.time()-t
     with cf.ThreadPoolExecutor(5) as ex:
-        for name,code,sec in ex.map(lambda f:f(),[lambda m=m:mode(m) for m in ['learners','deal','score','breadth']]+[arena]):
+        for name,code,sec in ex.map(lambda f:f(),[lambda m=m:mode(m) for m in ['learners','score','breadth']]+[arena]):
             exits[name]=code;timings[name]=sec;print(f'{name}: exit {code} after {sec:.0f}s',flush=True)
     # 4. Coach-in-the-loop bot learners.
     t=time.time()
@@ -138,7 +137,7 @@ def catalogue():
     return dict(puzzles=len(bank),sources=len({p['source'] for p in bank}),familySources=sources,strata=rows,tags=dict(tags.most_common()),motifTags=len([t for t in tags if not t.startswith(('plan:','phase:'))])),checks
 
 def summarize(args,tiers,exits,timings,fairy):
-    arena=load('arena.json');learners=load('summary-learners.json');deal=load('summary-deal.json');score=load('summary-score.json');breadth=load('summary-breadth.json')
+    arena=load('arena.json');learners=load('summary-learners.json');score=load('summary-score.json');breadth=load('summary-breadth.json')
     cat,catchecks=catalogue()
     bots={}
     for name,spec in tiers:
@@ -169,16 +168,15 @@ def summarize(args,tiers,exits,timings,fairy):
      '2':dict(title='Wide breadth of puzzles',failures=catfail+breadth['failures']+[m for m in lf if m.startswith('breadth:')]),
      '3':dict(title='Puzzles get continuously harder (and ease with failure)',failures=[m for m in lf if m.startswith('progression:')]+[m for m in botfail if 'clean success' in m]),
      '4':dict(title='A higher score makes puzzles harder (ability fixed)',failures=score['failures']),
-     '5':dict(title='Deal puzzles: harder, inside the draw, scheduled every 10–15 for free players',failures=deal['failures'],warnings=deal['warnings']),
     }
     other=[m for m in lf if not m.startswith(('breadth:','progression:'))]
     if other:claims['3']['failures']+=other
-    checks=arena['checks']+learners['checks']+deal['checks']+score['checks']+breadth['checks']+len(catchecks)+len(botchecks)+sum(load(f'summary-bot-{n}-{s}.json')['checks'] for n,_ in tiers for s in range(3))
+    checks=arena['checks']+learners['checks']+score['checks']+breadth['checks']+len(catchecks)+len(botchecks)+sum(load(f'summary-bot-{n}-{s}.json')['checks'] for n,_ in tiers for s in range(3))
     failures=sum(len(c['failures']) for c in claims.values())+sum(b['failures'] for b in bots.values())
     summary=dict(date=time.strftime('%Y-%m-%d'),timings=timings,exits=exits,fairy=fairy,checks=checks,failures=failures,claims=claims,catalogue=cat,bots=bots,botArenaSpearman=rho,
                  arena={k:v for k,v in arena.items() if k!='results'},arenaResults=arena['results'])
     (OUT/'summary.json').write_text(json.dumps(summary,indent=1,sort_keys=True))
-    write_report(summary,arena,learners,deal,score,breadth,cat,bots,args)
+    write_report(summary,arena,learners,score,breadth,cat,bots,args)
     for k,c in claims.items():print(f"claim {k}: {'PASS' if not c['failures'] else 'FAIL'} ({len(c['failures'])} failures) {c['title']}")
     for k,c in claims.items():
         for m in c['failures']:print(f'  [{k}] {m}')
@@ -186,17 +184,17 @@ def summarize(args,tiers,exits,timings,fairy):
     print(f"checks={checks} failures={failures} total={timings['total']:.0f}s -> {REPORT}")
     sys.exit(1 if failures else 0)
 
-def write_report(S,arena,learners,deal,score,breadth,cat,bots,args):
+def write_report(S,arena,learners,score,breadth,cat,bots,args):
     T=S['timings'];res=arena['results'];L=[]
     def verdict(k):
         c=S['claims'][k]
         if not c['failures']:return 'PASS'+(' (with warnings)' if c.get('warnings') else '')
         return f"FAIL ({len(c['failures'])} check{'s' if len(c['failures'])>1 else ''})"
     nat=[n for n in res if n.startswith('native')];fai=[n for n in res if n.startswith('fairy')]
-    fx=learners['fixed'];ss=deal['sameState'];fs=deal['freeSchedule'];cfx=learners['counterfactual']
+    fx=learners['fixed'];cfx=learners['counterfactual']
     sessions=learners['sessions']
     L+=['# Difficulty verification','',
-        f"Generated by `python3 scripts/run_difficulty_verification.py` on {S['date']} in {T['total']:.0f} s on this Mac (native build {T['native']:.0f} s, harness compile {T['harnessCompile']:.0f} s, selection modes and arena in parallel {max(T.get(m,0) for m in ['learners','deal','score','breadth','arena']):.0f} s, bot learners {T['botLearners']:.0f} s). "
+        f"Generated by `python3 scripts/run_difficulty_verification.py` on {S['date']} in {T['total']:.0f} s on this Mac (native build {T['native']:.0f} s, harness compile {T['harnessCompile']:.0f} s, selection modes and arena in parallel {max(T.get(m,0) for m in ['learners','score','breadth','arena']):.0f} s, bot learners {T['botLearners']:.0f} s). "
         f"{S['checks']:,} checks, {S['failures']} failures. Raw data: `reports/difficulty-verification/` (`summary.json`, `arena.json[l]`, `summary-*.json`, `*.jsonl`).",'',
         'All ratings are the `challenge-v2` catalogue scale (provisional, clamped 400–3000, trained on human-rated Lichess puzzles and extrapolated to mini boards; not human Elo). '
         'Bot tiers are reproducible search budgets, not Elo identities: an "effective rating" below is the catalogue rating a tier solves half the time against the exact defender. '
@@ -211,17 +209,15 @@ def write_report(S,arena,learners,deal,score,breadth,cat,bots,args):
     key3=f"fixed learners settle at T{fx['1200']['lateOffset']:+.0f} (T=1200) and T{fx['1600']['lateOffset']:+.0f} (T=1600) with clean success {fx['1200']['lateClean']:.2f}/{fx['1600']['lateClean']:.2f} vs target ≈{fx['1200']['lateTarget']:.2f}; improving learner Spearman {learners['improvingSpearman']:.2f}; success→next pick +{cfx['meanDiff']:.0f} vs failure"
     sc=score['table'];s1100=[r for r in sc if r['ability']==1100 and r['evidence']==0][0]
     key4=f"level strictly rises with score for every fixed ability; ability 1100: mean pick {s1100['means'][0]:.0f} at 0 points → {s1100['means'][score['scores'].index(1e6) if 1e6 in score['scores'] else 12]:.0f} at 1M → {s1100['means'][-1]:.0f} (ceiling)"
-    key5=f"same state: deal median +{ss['medianDiffWithHeadroom']:.0f} with headroom (predicted success {ss['meanDealPredicted']:.2f} vs {ss['meanOrdinaryPredicted']:.2f}), 0 at the catalogue ceiling; cycles {min(int(k) for k in fs['gapHistogram'])}–{max(int(k) for k in fs['gapHistogram'])}; {len(deal['warnings'])} warnings"
-    for k,keyn in [('1',key1),('2',key2),('3',key3),('4',key4),('5',key5)]:L.append(f"| {k} | {S['claims'][k]['title']} | **{verdict(k)}** | {keyn} |")
+    for k,keyn in [('1',key1),('2',key2),('3',key3),('4',key4)]:L.append(f"| {k} | {S['claims'][k]['title']} | **{verdict(k)}** | {keyn} |")
     L+=['','Failed checks:','']
     any_fail=False
     for k,c in S['claims'].items():
         for m in c['failures']:L.append(f'- [{k}] {m}');any_fail=True
     if not any_fail:L.append('- none')
-    L+=['','Warnings (design risks, not counted as failures):','']+[f'- [5] {w}' for w in deal['warnings']]+([] if deal['warnings'] else ['- none'])
     L+=['','## Reproduce','','```','python3 scripts/run_difficulty_verification.py            # everything below, ~3–4 min',
         'python3 scripts/benchmark_bot_calibration.py --help       # arena alone (needs the proof/difficulty CLIs built by the runner)',
-        f'reports/difficulty-verification/verification <score|learners|breadth|deal> {BANK} reports/difficulty-verification',
+        f'reports/difficulty-verification/verification <score|learners|breadth> {BANK} reports/difficulty-verification',
         '```','',f"Defaults: arena {arena['sample']} puzzles ({args.per_cell} per family × 100-point rating cell, all {arena['shapes']} shapes), {len(res)} tiers, certified mode plus play mode for improvements; bot learners {len(bots)} tiers × 3 seeds × {args.bot_attempts} puzzles; synthetic learners 3 seeds each.",'']
     # ---------------------------------------------------------------- claim 1
     L+=['## 1. Bot calibration','',
@@ -301,21 +297,6 @@ def write_report(S,arena,learners,deal,score,breadth,cat,bots,args):
         L.append(f"| {r['ability']:.0f} / {r['evidence']} level | "+' | '.join(f"{r['levels'][i]:.0f}" for i in idx)+f" | {num(r['scoreForLevelPlus100'])} | |")
         L.append(f"| {r['ability']:.0f} / {r['evidence']} mean pick | "+' | '.join(f"{r['means'][i]:.0f}" for i in idx)+f" | | {num(r['scoreForCeiling'])} |")
     L+=['',f"Mean stratum ceiling: {score['meanStratumCeiling']:.0f}. Per-stratum drops of more than 25 below the ceiling: {sum(r['stratumDropsBelowCeiling'] for r in score['table'])}. Level also rises strictly with ability at a fixed score (checked 400–3000)."]
-    # ---------------------------------------------------------------- claim 5
-    rows=[r for r in ss['rows'] if not r['ordinaryReview']]
-    by=collections.defaultdict(list)
-    for r in rows:by[r['state']].append(r)
-    L+=['','## 5. Deal puzzles','',
-        f"Same coach state with and without `dealPending` ({ss['states']} states from six learner trajectories, {ss['comparable']} without an ordinary review pick; {ss['reviewsBypassed']} states where the ordinary pick was a review that the deal correctly skipped):",'',
-        '| states from | n | ordinary target | ordinary pick | deal pick | median difference | equal (ceiling) | deal easier |','|---|---|---|---|---|---|---|---|']
-    for k,v in by.items():
-        d=sorted(x['deal']-x['ordinary'] for x in v)
-        L.append(f"| {k} | {len(v)} | {st.mean(x['ordinaryTarget'] for x in v):.2f} | {st.mean(x['ordinary'] for x in v):.0f} | {st.mean(x['deal'] for x in v):.0f} | {st.median(d):+.0f} | {sum(1 for x in d if x==0)} | {sum(1 for x in d if x<0)} |")
-    L+=['',f"Overall: mean {ss['meanDiff']:+.0f}, median {ss['medianDiff']:+.0f} (p10 {ss['p10Diff']:+.0f}, p90 {ss['p90Diff']:+.0f}); with ≥200 points of headroom below the stratum ceiling ({ss['withHeadroom']} states) median {ss['medianDiffWithHeadroom']:+.0f}. Coach-predicted success in those states {ss['meanDealPredicted']:.2f} (deal) vs {ss['meanOrdinaryPredicted']:.2f}. Frozen defender strength {ss['meanDealDefense']:.2f} vs {ss['meanOrdinaryDefense']:.2f}. Every deal pick matched the frozen shape/family draw, the draw was identical with and without the deal, and `begin` set `session.deal` and cleared `dealPending`.",'',
-        f"Schedule (free player with the offer available, {fs['deliveries']:,} deliveries): {fs['deals']} deals; first deal is delivery #{fs['firstDeal']}; cycle lengths {', '.join(f'{k}: {v}' for k,v in sorted(fs['gapHistogram'].items(),key=lambda kv:int(kv[0])))} (mean {fs['meanGap']:.2f}). Premium: 0 deals in 400 deliveries and the cycle never advanced. Offer unavailable for 40 deliveries: no deal; deals at deliveries {', '.join(str(x) for x in deal['edgeCases']['gatedDeals'])} after it became available. A repeated `noteDelivered` for one session counted once.",'',
-        f"Outcomes for a 1400-strength free learner: deal clean success {fs['dealClean']:.2f} vs ordinary {fs['ordinaryClean']:.2f} (coach-predicted {fs['dealMeanPredicted']:.2f} vs {fs['ordinaryMeanPredicted']:.2f}); solved within three hearts {fs['dealSolved']:.2f} vs {fs['ordinarySolved']:.2f}; mean rating {fs['dealMeanRating']:.0f} vs {fs['ordinaryMeanRating']:.0f}; mean score change per puzzle {fs['dealMeanScoreDelta']:+,.0f} vs {fs['ordinaryMeanScoreDelta']:+,.0f} points.",'',
-        f"PreparedChallengeGate: {deal['gate']['ordinaryPreparedAcceptedForDeal']}/{deal['gate']['tests']} ordinary-target puzzles were accepted for a deal turn and {deal['gate']['dealPreparedAcceptedForOrdinary']}/{deal['gate']['tests']} deal-target puzzles for an ordinary turn (`acceptsComposition(p, from: p)` is always true; the gate only bounds drift relative to the parent, never the current target).",'',
-        f"Premium bought while a deal is pending: pending before {deal['edgeCases']['pendingBeforePurchase']}, after a same-session `noteDelivered(free:false)` {deal['edgeCases']['pendingAfterSameSessionPremiumCall']}, next session marked deal {deal['edgeCases']['nextSessionMarkedDealAfterPurchase']}."]
     # ---------------------------------------------------------------- findings
     L+=['','## Weaknesses found (selection logic and catalogue; no app code changed)','']
     gm={n:res[n]['familyGroups'] for n in nat+fai if 'familyGroups' in res[n]}
@@ -323,18 +304,15 @@ def write_report(S,arena,learners,deal,score,breadth,cat,bots,args):
     mateR=[gm[n]['mate']['fit']['R50'] for n in gm if n!='native-1' and gm[n]['mate'].get('fit')]
     bm=[b['lateMateClean'] for n,b in bots.items() if n!='native-1' and b['lateAtCeiling']<0.2];bi=[b['lateImprovementClean'] for n,b in bots.items() if n!='native-1' and b['lateAtCeiling']<0.2]
     L+=[f"1. **Improvement ratings do not track bot difficulty, and sit high relative to mates.** Every tier from native-2 to fairy-d8 solves {min(impSolved):.0%}–{max(impSolved):.0%} of improvement puzzles while their mate R50 spans {min(mateR):.0f}–{max(mateR):.0f}; inside the improvement family the rating's AUC is only {min(gm[n]['improvement']['auc'] for n in gm):.2f}–{max(gm[n]['improvement']['auc'] for n in gm):.2f} and the per-family curve is too flat to locate for most tiers (R50 ≈ 2000+). In the coach loop the bots solve improvement puzzles {min(bi):.2f}–{max(bi):.2f} clean but mates only {min(bm):.2f}–{max(bm):.2f}. Bots are material searchers, and \"win material in two\" is exactly what material search does well, so this may overstate the problem for people; but on the evidence available the improvement family is rated several hundred points harder than its mate equivalents, and the coach's single ability (plus ±400 tag offsets) does not close the gap.",
-        f"2. **Clean success sits below the target band.** Fixed-strength learners settle with clean (first-try) success {fx['1200']['lateClean']:.2f} (T=1200) and {fx['1600']['lateClean']:.2f} (T=1600), while the coach aims at ≈{fx['1200']['lateTarget']:.2f} and, at selection time, expects {fx['1200']['latePredicted']:.2f}/{fx['1600']['latePredicted']:.2f} for the puzzles it serves. Cause: `candidates` ranks against `challengeLevel` = (1−w)·progression(score) + w·ability, and the score term holds the level {fx['1200']['lateLevel']-fx['1200']['lateAbility']:.0f}/{fx['1600']['lateLevel']-fx['1600']['lateAbility']:.0f} points above the ability estimate, which is itself accurate ({fx['1200']['lateAbility']:.0f}/{fx['1600']['lateAbility']:.0f}). The served rating therefore lands slightly *above* true strength ({fx['1200']['lateOffset']:+.0f}/{fx['1600']['lateOffset']:+.0f}) instead of ~170 below it. Penalties hold the score in equilibrium, so it does not run away, but the experienced success is about 45–50%, not the 0.52–0.78 band. Deals inherit the offset (deal clean {fs['dealClean']:.2f} vs expected {fs['dealMeanPredicted']:.2f}). Bot learners agree on mates, where ratings track bot strength (clean {min(bm):.2f}–{max(bm):.2f}); their overall {min(b['lateClean'] for n,b in bots.items() if n!='native-1' and b['lateAtCeiling']<0.2):.2f}–{max(b['lateClean'] for n,b in bots.items() if n!='native-1' and b['lateAtCeiling']<0.2):.2f} (below-ceiling tiers) is inside the band only because improvement puzzles are easy for them (item 1). This is a consequence of the documented design (score as progression pressure), so whether to change it is a product decision.",
+        f"2. **Clean success sits below the target band.** Fixed-strength learners settle with clean (first-try) success {fx['1200']['lateClean']:.2f} (T=1200) and {fx['1600']['lateClean']:.2f} (T=1600), while the coach aims at ≈{fx['1200']['lateTarget']:.2f} and, at selection time, expects {fx['1200']['latePredicted']:.2f}/{fx['1600']['latePredicted']:.2f} for the puzzles it serves. Cause: `candidates` ranks against `challengeLevel` = (1−w)·progression(score) + w·ability, and the score term holds the level {fx['1200']['lateLevel']-fx['1200']['lateAbility']:.0f}/{fx['1600']['lateLevel']-fx['1600']['lateAbility']:.0f} points above the ability estimate, which is itself accurate ({fx['1200']['lateAbility']:.0f}/{fx['1600']['lateAbility']:.0f}). The served rating therefore lands slightly *above* true strength ({fx['1200']['lateOffset']:+.0f}/{fx['1600']['lateOffset']:+.0f}) instead of ~170 below it. Penalties hold the score in equilibrium, so it does not run away, but the experienced success is about 45–50%, not the 0.52–0.78 band. Bot learners agree on mates, where ratings track bot strength (clean {min(bm):.2f}–{max(bm):.2f}); their overall {min(b['lateClean'] for n,b in bots.items() if n!='native-1' and b['lateAtCeiling']<0.2):.2f}–{max(b['lateClean'] for n,b in bots.items() if n!='native-1' and b['lateAtCeiling']<0.2):.2f} (below-ceiling tiers) is inside the band only because improvement puzzles are easy for them (item 1). This is a consequence of the documented design (score as progression pressure), so whether to change it is a product decision.",
         f"3. **Mirrored repeats bypass the seen penalty and are paid in full.** `candidates` penalises `recent.contains(base.id+\"-v\")` only for the randomly drawn reflection `v`, and `begin` sets `reattempt` from the exact variant ID. A previously served source therefore returns as another reflection with no penalty once it leaves the last 12 attempts, and earns full (not half) points. In the first 500 picks: {pct(f15['sourceRepeatRate'])} of a 1500-strength learner's puzzles and {pct(ff['sourceRepeatRate'])} of a perfect player's were previously served sources ({f15['mirroredRepeatsFullReward']} and {ff['mirroredRepeatsFullReward']} mirrored repeats at full reward). Improvement strata (32 sources on 21 of 25 shapes) are hit hardest ({pct(f15['improvementSourceRepeatRate'])}).",
-        f"4. **The catalogue ceiling caps progression.** Perfect players reach the ceiling within ~25 puzzles; afterwards the level keeps rising ({fc['blockLevel'][-1]:.0f}) but selection cannot, and the served rating drifts down ({fc['blockRating'][1]:.0f} → {fc['blockRating'][-1]:.0f}) as the top items are used up. Deal puzzles are no harder than ordinary ones at the ceiling (median difference 0 for the fast-correct and 2000-strength states). Improvement maxima are 1580–2014 per shape.",
-        f"5. **Deal difficulty depends on call order outside the coach.** `PreparedChallengeGate.revalidate` is target-agnostic (all {deal['gate']['tests']} ordinary-prepared puzzles passed for a deal turn), and a `dealPending` scheduled before a Premium purchase survives into the next session (`noteDelivered` ignores a repeat call for the same session). GameModel is not wired to `noteDelivered` yet; when it is, it must set `dealPending` before preparation starts (or the gate must compare against the deal target) and clear `dealPending` on purchase.",
-        f"6. **Deal puzzles cost points on average.** For a 1400-strength free learner a deal changed the score by {fs['dealMeanScoreDelta']:+,.0f} on average versus {fs['ordinaryMeanScoreDelta']:+,.0f} for ordinary puzzles (the three-heart failure charge is 2.5× a larger value). That may be intended, but players are penalised for a puzzle chosen to be failed ~60% of the time.",
+        f"4. **The catalogue ceiling caps progression.** Perfect players reach the ceiling within ~25 puzzles; afterwards the level keeps rising ({fc['blockLevel'][-1]:.0f}) but selection cannot, and the served rating drifts down ({fc['blockRating'][1]:.0f} → {fc['blockRating'][-1]:.0f}) as the top items are used up. Improvement maxima are 1580–2014 per shape.",
         f"7. **Struggling players carry a large score.** After a strong start the score-driven level stays above ability while the banked score is high; each failure at ~1900 costs ≈2.5·1900^1.5 ≈ 207K points, so easing works mainly by draining the score (block means {max(sg['blockScore']):,.0f} → {sg['blockScore'][-1]:,.0f}). It eased within about one block here, but the mechanism is punitive rather than adaptive."]
     L+=['','## Limitations','',
         '- Ratings are a provisional model scale; bot tiers measure search budgets, not people. `native-1/2/4` share the probes that produced the rating features, so their agreement with the ratings is partly by construction; Fairy-Stockfish tiers and `native-3/5/6` are the less circular evidence.',
         '- Bots are deterministic: in the bot-learner loop the first miss stands for three hearts, and hints/undo are never used. Synthetic learners use independent tries with one logistic scale (174) and no hints, undo or time variation beyond fixed paces.',
         '- The arena uses the exact defender (strength 1). In the app the defender is forgiving at low frozen strengths, so in-app success is higher than certified-mode R50 implies; the bot-learner loop includes that effect.',
         '- Production delivers native compositions (re-measured, −175/+250 of the parent) and prepared handoffs; this harness serves bank variants only.',
-        '- The deal schedule is tested at the coach API (`noteDelivered`); GameModel does not call it yet, so app-level ordering (preparation, purchase, relaunch, undo of a failed session) is untested.',
         '- Harness history (2026-12-02): thresholds were fixed before the main run, after a 128-puzzle arena pilot that set the saturation cut-offs and the Fairy depth ladder. Three harness checks were corrected after the first full run because they measured the wrong quantity: the target-rating clamp (2830 when the level is 3000), fast-correct rise (the first 25-puzzle block already contains the climb) and exact repeats (now excluding intentional reviews). One ill-posed check (mean late target ≥ 0.70 for the struggling learner) was replaced by the reported relief share. The per-family-group fits and the mate/improvement split of bot-learner success were added after that run as descriptive tables (not asserted).',
         '','## Existing harnesses (run on 2026-12-02 before this verification; static record, not re-run by this script)','',
         '- `python3 scripts/run_difficulty_regressions.py`: 5,489 checks, 0 failures (65 s); refreshed `reports/DIFFICULTY-PROGRESSION.md`.',

@@ -1,5 +1,9 @@
 # CloudChess Unlimited — monetization branch
 
+> **December 4, 2026 (2.2 revised): paid app.** CloudChess 2.2 costs $7.99 up front and has no
+> in-app purchases, subscriptions, ads or limits. Everything below about quotas, ads, Premium and
+> deal plans is historical. See [docs/PLAY_ON_AND_ADS.md](../docs/PLAY_ON_AND_ADS.md).
+
 > **December 2, 2026 (2.2): ads removed.** Free play is again an hourly quota:
 > 10 puzzles per rolling hour (`HourlyAllowance.limit`), every started puzzle
 > counted once, with a local notification when 8 are free again. The run-out

@@ -151,9 +151,6 @@ struct PuzzleSession:Codable {
     /// History index of the first learner move the all-defenses proof rejected.
     /// Play continues from it; only the horizon decides a heart. Undo past it clears it.
     var offTrack:Int?
-    /// A free player's harder deal puzzle: solving it unlocks the Premium deal.
-    var deal:Bool?
-    var dealIntroduced:Bool?
     var nextHintStage:Int {hintPosition==moves.joined(separator:" ") ? min(3,max(0,hintStage ?? 0))+1:1}
     mutating func revealHint() {
         let stage=nextHintStage
@@ -246,24 +243,7 @@ struct FocusedPuzzleSelection:Codable,Equatable {
     }
 }
 
-/// Free players meet one harder "deal" puzzle every 10–15 delivered puzzles
-/// (rolled per cycle from the coach's seeded RNG). Only the free, eligible
-/// player's ordinary puzzles count; a deal puzzle starts the next cycle.
-struct DealSchedule:Codable,Equatable {
-    static let period=10...15
-    var count=0
-    var due:Int?
-    var lastSession:String?
-}
-
 struct AdaptivePuzzleCoach:Codable {
-    /// Success probability a deal puzzle is chosen for: about 100 Elo above the
-    /// player's level, versus about 170 below it for ordinary puzzles.
-    static let dealTarget=0.40
-    /// The next tactical selection is a deal puzzle (set while the previous
-    /// puzzle is delivered so background preparation targets it too).
-    var dealPending:Bool?
-    var dealSchedule:DealSchedule?
     var focusedSelection:FocusedPuzzleSelection?
     var previousFocusedMate:Bool?
     var suspendedModeSession:PuzzleSession?
@@ -441,7 +421,6 @@ struct AdaptivePuzzleCoach:Codable {
     }
     var target:Double {target(for:.tactics)}
     func target(for kind:ChallengeKind)->Double {
-        if kind == .tactics,dealPending==true {return Self.dealTarget}
         let history=attempts.filter{($0.kind ?? .tactics)==kind}
         let recent=history.suffix(4)
         let modeStreak=history.reversed().prefix(while:{$0.clean}).count
@@ -547,7 +526,7 @@ struct AdaptivePuzzleCoach:Codable {
         }
         ranked.sort{$0.0 == $1.0 ? $0.2.id<$1.2.id:$0.0<$1.0}
         var picks=Array(ranked.lazy.map{$0.2.variant($0.1)}.filter{$0.repeatKeys.isDisjoint(with:blocked)}.prefix(16))
-        if reviewSlot,dealPending != true,let review=reviews.first(where:{eligibleReview($0)}) {picks.insert(review.puzzle,at:0)}
+        if reviewSlot,let review=reviews.first(where:{eligibleReview($0)}) {picks.insert(review.puzzle,at:0)}
         return picks
     }
     mutating func begin(_ p:TrainingPuzzle) {
@@ -559,27 +538,11 @@ struct AdaptivePuzzleCoach:Codable {
         session=PuzzleSession(puzzle:p);session?.requiresAdmission=true;session?.reattempt=seen.contains(p.id);session?.evaluation=p.initialEvaluation
         let opponent=p.calibrationOpponent ?? opponentRating(for:p.kind)
         session?.opponentElo=opponent
-        if dealPending==true,p.kind == .tactics {session?.deal=true}
-        dealPending=nil
         if !p.kind.usesHearts {
             if previousOpponents==nil {previousOpponents=[:]}
             previousOpponents?[p.kind.rawValue]=opponent
         }
         seen.append(p.id);if seen.count>8000{seen.removeFirst(seen.count-8000)}
-    }
-    /// Called once per delivered puzzle. `free`: no Premium; `offerAvailable`:
-    /// the deal can be shown and bought (eligible, products known, none won).
-    mutating func noteDelivered(free:Bool,offerAvailable:Bool) {
-        guard let s=session else{return}
-        var schedule=dealSchedule ?? DealSchedule()
-        guard schedule.lastSession != s.id else{return}
-        schedule.lastSession=s.id
-        if s.deal==true {schedule.count=0;schedule.due=nil}
-        else if free {schedule.count+=1}
-        if schedule.due==nil {schedule.due=DealSchedule.period.lowerBound+Int(nextRandom()%UInt64(DealSchedule.period.count))}
-        // The deal is the due-th puzzle of its cycle.
-        dealPending=free && offerAvailable && schedule.count>=(schedule.due ?? 10)-1 ? true:nil
-        dealSchedule=schedule
     }
     // Idempotent across app suspension, retries, and a relaunch during confetti.
     @discardableResult mutating func finish(skipped:Bool=false,now:Double=Date().timeIntervalSince1970)->Bool {
@@ -709,10 +672,8 @@ struct ChallengeScore:Codable {
     var bestRating:Double?
     var completed:Set<String>=[]
     static func value(rating:Double,kind:ChallengeKind = .tactics)->Double {pow(max(400,min(3000,rating.isFinite ? rating:400)),1.5)*kind.rewardMultiplier}
-    /// A deal puzzle is a bonus: missing or skipping it never costs progress.
     static func penalty(_ s:PuzzleSession)->Double {
-        if s.deal==true {return 0}
-        return value(rating:s.puzzle.rating,kind:s.puzzle.kind)*((s.puzzle.kind.usesHearts ? Double(max(0,s.mistakes))*0.25:0)+max(0,s.extraPenalty ?? 0))
+        value(rating:s.puzzle.rating,kind:s.puzzle.kind)*((s.puzzle.kind.usesHearts ? Double(max(0,s.mistakes))*0.25:0)+max(0,s.extraPenalty ?? 0))
     }
     static func delta(rating:Double,mistakes:Int,retry:Bool,success:Bool,extraPenalty:Double=0,kind:ChallengeKind = .tactics)->Double {
         value(rating:rating,kind:kind)*((success ? (retry ? 0.5:1):0)-(kind.usesHearts ? Double(max(0,mistakes))*0.25:0)-max(0,extraPenalty))

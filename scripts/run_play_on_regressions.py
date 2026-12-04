@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Play-on hearts, the adaptive defender, never-repeat retirement, hourly allowance and on-track proof regressions.
+"""Play-on hearts, the adaptive defender, never-repeat retirement and on-track proof regressions.
 Requires the macOS native libraries (scripts/build_native_engine.py --sdk macosx);
 the candidate-proof checks also need python-chess.
 """
@@ -19,8 +19,6 @@ for test in ['test_failure_retirement','test_focused_puzzles','test_prepared_gat
     run(['swiftc','-O','-D','DEBUG','-parse-as-library','-import-objc-header','NativeEngine/CloudChess-Bridging-Header.h',*sources,f'scripts/{test}.swift',*link,'-o',str(OUT/test)])
     with (OUT/(test+'.log')).open('w') as log:run([str(OUT/test),bank],stdout=log)
     print(test,(OUT/(test+'.log')).read_text().strip()[-300:])
-run(['swiftc','-O','-parse-as-library','CloudChess/PuzzleAllowance.swift','scripts/test_hourly_allowance.swift','-o',str(OUT/'test_hourly_allowance')])
-print(run([str(OUT/'test_hourly_allowance')],capture_output=True,text=True).stdout.strip())
 # The tiny command-line transport calls the exact shipping CCPuzzle entrypoint.
 cli=OUT/'proof_cli.mm'
 cli.write_text('''#import "ChessBridge.h"

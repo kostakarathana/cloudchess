@@ -1,5 +1,5 @@
 {
-  "updated": "December 2, 2026",
+  "updated": "December 4, 2026",
   "contact": "kostakarathanasopoulos@proton.me",
   "baseURL": "https://kostakarathana.github.io/cloudchess-support/",
   "pages": [
@@ -17,16 +17,12 @@
           "body": "From version 2.2, CloudChess shows no ads and contains no advertising or analytics SDK. It does not track you across other companies’ apps or websites, and it does not collect your games or scores."
         },
         {
-          "title": "Notifications",
-          "body": "If you allow notifications, CloudChess schedules a local reminder on your device for when your free puzzles have refilled. The reminder is created on the device; no server is involved. You can turn notifications off at any time in iOS Settings."
-        },
-        {
-          "title": "Optional subscriptions",
-          "body": "CloudChess offers optional monthly and yearly Premium subscriptions through Apple In-App Purchase, with a free trial or a puzzle-deal discount for eligible new subscribers. Apple handles payments, trials, offers and billing; CloudChess never receives your card details. The app verifies subscription transactions on your device and keeps a local record of the free puzzles you have started in the iOS Keychain. This record may survive deleting and reinstalling the app. It is not sent to a CloudChess server. Restore purchases and Manage subscription are available in Settings. Deleting the app does not cancel your subscription; cancel it through your Apple Account."
+          "title": "Buying CloudChess",
+          "body": "From version 2.2, CloudChess is a one-time purchase on the App Store, with no in-app purchases or subscriptions. Apple handles the payment; CloudChess never receives your card details or Apple Account information. Earlier versions offered Premium subscriptions. They end with version 2.2 and will not renew. You can review past subscriptions in your Apple Account settings."
         },
         {
           "title": "Storage and removal",
-          "body": "Game records remain until removed with the app. Use Delete App in iOS Settings to remove these game records; Offload App retains them. The free-puzzle record in Keychain may remain after deletion. Device backups may contain app data according to your Apple backup settings; manage those backups in your device settings."
+          "body": "Game records remain until removed with the app. Use Delete App in iOS Settings to remove these game records; Offload App retains them. Earlier versions kept a small record of free puzzles in the iOS Keychain, which may remain after deletion; version 2.2 no longer uses it. Device backups may contain app data according to your Apple backup settings; manage those backups in your device settings."
         },
         {
           "title": "Support and external pages",
@@ -62,8 +58,8 @@
           "body": "Your Elo, progress and collected styles are stored on this device. Updating the app preserves its local data. Deleting the app removes local progress; avoid deleting it as a troubleshooting step unless you intend to reset it."
         },
         {
-          "title": "Free play and Premium",
-          "body": "Free play includes 10 puzzles every hour. Every puzzle you start counts, whether you solve it, skip it or run out of hearts; each one returns an hour after it started, and if you allow notifications CloudChess tells you when 8 are ready again. Premium (monthly or yearly) gives unlimited puzzles. Every 10–15 puzzles, free players may get a harder deal puzzle: solve it to unlock 50% off either plan for the first year (for eligible new subscribers; claim it within 7 days from Settings). Reopening a current puzzle, hints and undo never use another puzzle. CloudChess works fully offline for everyone. Open Settings to subscribe, restore purchases, or manage and cancel your subscription. Prices are shown by the App Store in your local currency."
+          "title": "Buying CloudChess",
+          "body": "From version 2.2, CloudChess is a one-time purchase on the App Store: every puzzle is included, with no hourly limit, ads, in-app purchases or subscriptions, and it works fully offline. If you subscribed to Premium in an earlier version, that subscription ends with version 2.2 and will not renew; version 2.2 includes unlimited puzzles for everyone. You can review or cancel any remaining subscription in your Apple Account settings."
         }
       ],
       "links": []
