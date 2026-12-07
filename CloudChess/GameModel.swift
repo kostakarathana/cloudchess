@@ -9,8 +9,106 @@ struct PositionState:Codable {
 }
 
 @MainActor final class GameModel:ObservableObject {
-    // 2.2: CloudChess is a paid app (one purchase on the App Store). There is
-    // no in-app purchase, subscription, hourly limit or ad: every puzzle is free.
+    // MARK: Free play and Premium
+    // Eight free puzzles per rolling hour. The ninth still loads, then the
+    // Premium card rises over it with a countdown; the locked puzzle starts by
+    // itself when a free slot returns, or at once with Premium (Lifetime, its
+    // 2-week free trial, or Monthly).
+    let subscription = SubscriptionStore.shared
+    @Published var showSubscription = false
+    /// Why the Premium card is open (Settings, the locked ninth puzzle, the trial's end).
+    @Published private(set) var premiumReason = PremiumReason.opened
+    /// The current puzzle is on the board but not admitted: no free puzzle is
+    /// left this hour. Board input and the gameplay controls are blocked.
+    @Published private(set) var accessLocked = false
+    private var accessTimer:Task<Void,Never>?
+    private var lockPresentation:Task<Void,Never>?
+    /// The locked puzzle's card has not been seen yet (e.g. the app was not
+    /// active when it was due): it rises when the app is next active.
+    private var lockCardPending=false
+    /// From Settings; while a puzzle is locked the card keeps its countdown and Not now.
+    func openPremium() {lockPresentation?.cancel();lockCardPending=false;premiumReason = accessLocked ? .runOut:.opened;showSubscription=true}
+    func showRunOut() {
+        guard accessLocked else {openPremium();return}
+        lockPresentation?.cancel();lockCardPending=false;premiumReason = .runOut;showSubscription=true
+    }
+    func closeSubscription() {
+        let reason=premiumReason
+        premiumReason = .opened;showSubscription=false
+        if reason == .runOut,accessLocked,!subscription.unlimited {Task{await subscription.requestRefillReminder()}}
+        Task{await unlockIfAllowed()}
+    }
+    /// Counts the delivered puzzle once against this hour's free puzzles. With
+    /// none left (or an unreadable ledger) it stays locked: access is never
+    /// granted on a storage failure.
+    private func admitCurrentPuzzle() async throws {
+        guard let session=coach.session,!session.recorded,session.requiresAdmission==true else {accessLocked=false;return}
+        await subscription.start()
+        do {try await subscription.admit(session:session.id)}
+        catch {if coach.session?.id==session.id {accessLocked=true};return}
+        guard coach.session?.id==session.id else{return}
+        coach.session?.requiresAdmission=false;accessLocked=false
+        try await save()
+    }
+    /// After the locked puzzle is revealed, the Premium card quickly rises over it.
+    private func presentLock() {
+        guard accessLocked else{return}
+        world.onCancelDrag?();pauseClock()
+        scheduleAccessRetry();subscription.refreshRefillReminder()
+        lockPresentation?.cancel();lockCardPending=true
+        let delay=world.reducedMotion ? 0.35:0.9
+        lockPresentation=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(delay))} catch {return}
+            guard let self,self.accessLocked,self.lockCardPending,!self.showSubscription else{return}
+            // Not active yet (a relaunch still settling, or away): resumeWaiting shows it.
+            guard self.foreground else{return}
+            self.lockCardPending=false
+            self.premiumReason = .runOut;self.showSubscription=true
+        }
+    }
+    /// Once after the Lifetime trial ends, on the next free puzzle.
+    private func presentTrialEnded() {
+        guard !accessLocked,subscription.trialEndNoticePending,coach.session?.recorded==false else{return}
+        lockPresentation?.cancel()
+        let delay=world.reducedMotion ? 0.35:0.9
+        lockPresentation=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(delay))} catch {return}
+            guard let self,!self.accessLocked,self.foreground,!self.showSubscription,!self.showInfo,self.subscription.trialEndNoticePending else{return}
+            self.subscription.noteTrialEndShown()
+            self.premiumReason = .trialEnded;self.showSubscription=true
+        }
+    }
+    private func scheduleAccessRetry() {
+        accessTimer?.cancel();accessTimer=nil
+        guard accessLocked,let next=subscription.nextAvailable else{return}
+        accessTimer=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(max(0.5,next.timeIntervalSince(SubscriptionStore.shared.now)+0.5)))} catch {return}
+            guard let self else{return}
+            self.accessTimer=nil
+            await self.unlockIfAllowed()
+        }
+    }
+    /// Starts the locked puzzle once a free slot is back (after the card is
+    /// closed) or immediately with Premium.
+    func unlockIfAllowed() async {
+        guard accessLocked else{return}
+        guard subscription.unlimited || !subscription.exhausted else {scheduleAccessRetry();return}
+        guard foreground,subscription.unlimited || !showSubscription else{return}
+        try? await admitCurrentPuzzle()
+        guard !accessLocked else {scheduleAccessRetry();return}
+        lockPresentation?.cancel();lockCardPending=false;accessTimer?.cancel();accessTimer=nil
+        if sound {outcomeHapticGenerator.notificationOccurred(.success)}
+        presentFirstIntroduction();checkpoint()
+    }
+    /// Back in the foreground while locked: unlock if a slot returned,
+    /// otherwise keep waiting quietly (the card is not re-shown).
+    private func resumeWaiting() {
+        guard accessLocked else{return}
+        Task {
+            await unlockIfAllowed()
+            if accessLocked,lockCardPending,!showSubscription {presentLock()}
+        }
+    }
     static let initialFEN="8/8/8/8/8/8/8/8 w - - 0 1"
     @Published var state=PositionState(fen:initialFEN,moves:[],san:[],legal:[],turn:"white",check:false,result:nil,capturedWhite:[],capturedBlack:[],lastMove:nil)
     @Published private(set) var dimensions=BoardDimensions.standard
@@ -86,7 +184,7 @@ struct PositionState:Codable {
     private var replayToken=UUID()
     private var replayLoading=false
     var nextHintStage:Int {coach.session?.nextHintStage ?? 1}
-    var canHint:Bool {!busy && !replayActive && !showInfo && foreground && phase=="playing" && connected && state.result==nil && challengeKind != .whosWinning && !guidedSolve}
+    var canHint:Bool {!accessLocked && !busy && !replayActive && !showInfo && foreground && phase=="playing" && connected && state.result==nil && challengeKind != .whosWinning && !guidedSolve}
     var hintTitle:String {"Reveal the key piece?"}
     /// "No winning moves in this position!" — shown free of charge when the
     /// exact prover shows the objective can no longer be forced from here.
@@ -116,7 +214,7 @@ struct PositionState:Codable {
     }
     func undoFromNoWin() async {showNoWin=false;await undo()}
 
-    var canUndo:Bool {!replayActive && challengeKind != .whosWinning && !replayActive && !busy && !showInfo && !guidedSolve && foreground && (phase=="playing" || phase=="failed") && !(coach.session?.moves.isEmpty ?? true) && coach.session?.succeeded != true}
+    var canUndo:Bool {!accessLocked && !replayActive && challengeKind != .whosWinning && !replayActive && !busy && !showInfo && !guidedSolve && foreground && (phase=="playing" || phase=="failed") && !(coach.session?.moves.isEmpty ?? true) && coach.session?.succeeded != true}
     var puzzleReward:Double {coach.session?.reward ?? 0}
     /// Improve in x shows the material balance against its starting mark.
     var showsMaterialBar:Bool {puzzle.map{$0.kind == .tactics && $0.mate==0} ?? false}
@@ -137,6 +235,7 @@ struct PositionState:Codable {
         #endif
     }
     private func finishGeneration() async throws {
+        try await admitCurrentPuzzle()
         // Upload meshes/materials while the loader or journey still covers the
         // board, instead of letting its first visible frame perform that work.
         await world.prepareForDisplay?()
@@ -509,6 +608,7 @@ struct PositionState:Codable {
     var remaining:Int {coach.session?.recorded==true ? 0:max(0,(puzzle?.solverMoves ?? 1)-(state.moves.count+1)/2)}
     var diagnostic:String {
         "generationWorkMs:\(generationWorkMilliseconds),generationFullMs:\(generationFullMilliseconds),errorDetail:\((error ?? "").replacingOccurrences(of:",",with:";").replacingOccurrences(of:"\n",with:" ")),searchExecuted:\(NativeChess.searchMetrics["executed"] ?? 0),searchJoined:\(NativeChess.searchMetrics["joined"] ?? 0),searchPreserved:\(NativeChess.searchMetrics["preserved"] ?? 0),lastJourneyMs:\(Int(lastJourneyDuration*1000)),journeyFallbacks:\(journeyFallbacks),hintMarks:\(world.marks.childNodes.count),hintPulse:\(world.pulsingPiece ? 1:0),undoTipEvents:\(coach.undoTips?.events ?? 0),undoTipsShown:\(coach.undoTips?.shown ?? 0),undoTip:\(undoTip == nil ? 0:1),boardMatches:\(world.symbols==CloudScene.decode(state.fen).filter{dimensions.position($0.key) != nil} ? 1:0),journey:\(journeyActive ? 1:0),journeyFallback:\(journeyFallback ? 1:0),replay:\(replayActive ? 1:0),replayIndex:\(replayIndex),replayCount:\(replayCount),hintStage:\(coach.session?.hintStage ?? 0),hintDiscounts:\(coach.session?.hintDiscounts ?? 0),moveGrade:\(world.moveQuality.lastQuality),gradeEvents:\(world.moveQuality.events),gradeSquare:\(world.moveQuality.square),judgmentAnswer:\(puzzle?.judgment?.verdict.rawValue ?? ""),blunderPly:\(coach.session?.blunderPly ?? -1),blunderProgress:\(blunderProgress),challengeLevel:\(Int(coach.challengeLevel(challengeKind))),opponent:\(Int(coach.session?.opponentElo ?? 0)),modeAbility:\(Int(coach.modeAbility(challengeKind))),targetRating:\(Int(coach.targetRating(for:challengeKind))),scoreEvents:\(scoreFeedbackID),scoreDirection:\(scoreDirection),mistakeFeedback:\(mistakeFeedbackCount),outcomeHaptics:\(outcomeHapticCount),evaluating:\(evaluationActivity == nil ? 0:1),cooldowns:\(coach.activeCooldowns().count),retired:\(coach.retiredPuzzleKeys?.count ?? 0),offTrack:\(coach.session?.offTrack ?? -1),movesUsed:\(movesUsed),material:\(materialBalance),startMaterial:\(startingMaterial)," +
+        "freeRemaining:\(subscription.remaining),nextFree:\(Int(subscription.nextAvailable?.timeIntervalSince1970 ?? 0)),refillAt:\(Int(subscription.refillScheduled?.timeIntervalSince1970 ?? 0)),locked:\(accessLocked ? 1:0),premium:\(showSubscription ? premiumReason.rawValue:""),unlimited:\(subscription.unlimited ? 1:0),access:\(subscription.accessName),trialUsed:\(subscription.trialUsed ? 1:0)," +
         "elo:\(displayedElo ?? 0),bestElo:\(bestElo ?? 0),hearts:\(coach.remainingHearts),best:\(Int(coach.scoring?.best ?? 0)),generating:\(isGenerating ? 1:0),generationStep:\(generationStep),contents:\(collection.pending?.shards.count ?? 0),undos:\(coach.session?.undoCount ?? 0),reward:\(Int(puzzleReward))," +
         "lastTurnMs:\(lastTurnMilliseconds),preparedReplyUsed:\(preparedReplyUsed),preparedReplies:\(preparedReplies.count),preparedMoves:\(preparedMoves),preparedMoveUsed:\(preparedMoveUsed),preparedReady:\(preparedReady),preparedUsed:\(preparedUsed),pendingMove:\(pendingMove ?? ""),visibleSquares:\(world.symbols.keys.sorted().joined(separator:"|")),rewardPicks:\(collection.pending?.choices.count ?? 0),rewardChosen:\((collection.pending?.choices ?? []).map(String.init).joined(separator:"|")),rewardOwned:\(collection.quantities.values.reduce(0,+)),profileSaved:\(UserDefaults(suiteName:"com.maroon.CloudChess.profile-tests")!.object(forKey:"cloudchess.profileLink")==nil ? 0:1),profileFile:\(FileManager.default.fileExists(atPath:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("CloudChess/profiles.sqlite3").path) ? 1:0),night:\(night ? 1:0),sidePulse:\(world.sidePulses),sidePulsing:\(world.sidePulsing ? 1:0),failureCard:\(showFailure ? 1:0),guided:\(guidedSolve ? 1:0),arrow:\(world.guideArrow ?? ""),noWin:\(showNoWin ? 1:0),defense:\(Int(((coach.session.map{defenseStrength($0)} ?? 1)*100).rounded())),defenseStyle:\(lastDefenseStyle),motion:\(motion ? 1:0),boardTheme:\(collection.selectedBoard),pieceTheme:\(collection.selectedPieces),ownedBoards:\(collection.masks.count),collectionSolved:\(collection.successes),rewardBoard:\(collection.pending == nil ? 0:1),winning:\((guide["winning"] as? [String] ?? []).joined(separator:"|")),instructionType:\(instructionType),revealed:\(boardRevealed ? 1:0),kind:\(challengeKind.rawValue),cp:\(Int(coach.session?.evaluation ?? 0)),score:\(Int(liveScore)),selected:\(selected ?? ""),moves:\(state.moves.count),error:\(error == nil ? 0:1),itemRating:\(Int(puzzle?.rating ?? 0)),difficulty:\(puzzle?.difficultyVersion ?? "legacy"),side:\(solverWhite ? "white":"black"),phase:\(phase),ready:\(!busy && phase=="playing" && guideTask==nil ? 1:0),completed:\(coach.total),mistakes:\(coach.session?.mistakes ?? 0),hints:\(coach.session?.hints ?? 0),rating:\(Int(coach.ability.mean)),id:\(puzzle?.id ?? ""),next:\((guide["line"] as? [String])?.first ?? ""),legal:\(state.legal.joined(separator:"|")),confetti:\(world.celebration.count),bursts:\(world.celebration.bursts)"
     }
@@ -587,7 +687,7 @@ struct PositionState:Codable {
     private func resumeClock() {
         NativeChess.setGameplayActive(foreground && !overlay)
         schedulePreparation()
-        if foreground && !replayActive && !overlay && !busy && !showInfo && boardRevealed && phase=="playing" && coach.session?.recorded==false && clockStarted==nil {clockStarted=ProcessInfo.processInfo.systemUptime}
+        if foreground && !accessLocked && !replayActive && !overlay && !busy && !showInfo && boardRevealed && phase=="playing" && coach.session?.recorded==false && clockStarted==nil {clockStarted=ProcessInfo.processInfo.systemUptime}
     }
     func setActive(_ active:Bool) {
         if !active {
@@ -596,10 +696,12 @@ struct PositionState:Codable {
         }
         objectWillChange.send()
         pauseClock();foreground=active;NativeChess.setGameplayActive(active && !overlay);checkpoint();resumeClock()
-        if active {Task{await refreshConnectedProfile()};presentSidePulse()}
+        if active {Task{await refreshConnectedProfile()};presentSidePulse();resumeWaiting()}
     }
     func didEnterBackground() {
         stopPreparation()
+        lockPresentation?.cancel()
+        subscription.refreshRefillReminder()
         objectWillChange.send();pauseClock();foreground=false;NativeChess.setGameplayActive(false)
         // Returning resumes the same board directly; there is no return card.
         if puzzle != nil {world.onCancelDrag?();world.cancelSidePulse()}
@@ -677,15 +779,19 @@ struct PositionState:Codable {
             if testing,ProcessInfo.processInfo.arguments.contains("--art-audit") {await CollectionArt.audit()}
             #endif
             await generationProgress(1)
-            // The bank decode and shared artwork warm-up are independent.
+            // StoreKit reconciliation, the bank decode and shared artwork warm-up
+            // are independent; none waits for the others on the cold path.
+            async let access:Void = subscription.start()
             async let sharedAssets:Void = CollectionArt.prepareShared(board:displayedBoard,pieces:displayedPieces)
             if bank.isEmpty {
                 guard let url=Bundle.main.url(forResource:"puzzles",withExtension:"json",subdirectory:"EngineResources") else{throw failure("Missing offline puzzle bank")}
                 bank=try await Task.detached(priority:.userInitiated){try JSONDecoder().decode([TrainingPuzzle].self,from:Data(contentsOf:url))}.value
             }
-            await sharedAssets
+            await access;await sharedAssets
             coach.migrateDifficulty()
             #if DEBUG
+            // --introduced: both puzzle types' first-time cards were already read.
+            if testing,ProcessInfo.processInfo.arguments.contains("--introduced") {coach.introductions=(coach.introductions ?? []).union(["type-v3:mate","type-v3:improvement"])}
             if testing,let a=ProcessInfo.processInfo.arguments.first(where:{$0.hasPrefix("--challenge=")}),let k=ChallengeKind(rawValue:String(a.dropFirst(12))) {coach.challengeMode=k}
             #endif
             loadProfilePrior()
@@ -700,6 +806,7 @@ struct PositionState:Codable {
                 coach.session?.puzzle=measured;try await save()
             }
             if let s=coach.session,!s.recorded {
+                try await admitCurrentPuzzle()
                 let response=try await NativeChess.call(s.puzzle.request(moves:s.moves))
                 await prepareScene(response);apply(response);connected=true;error=nil
                 if s.puzzle.kind != .tactics {
@@ -734,6 +841,7 @@ struct PositionState:Codable {
         if preparedPuzzles[.tactics]==nil {await awaitNextPreparation(upTo:1.2)}
         stopPreparation();guideTask?.cancel();guideTask=nil
         evaluationActivity=nil;world.moveQuality.clear();world.cancelSidePulse();sidePulsePending=false;showFailure=false;showNoWin=false;endGuidedSolve()
+        lockPresentation?.cancel();lockCardPending=false;accessTimer?.cancel();accessTimer=nil;accessLocked=false
         generationStartedAt=ProcessInfo.processInfo.systemUptime
         isGenerating=true;generationStep=0;error=nil
         await generationProgress(1)
@@ -992,7 +1100,7 @@ struct PositionState:Codable {
         try await cloudJourney()
     }
     private func canPickUp(_ square:String)->Bool {
-        challengeKind != .whosWinning && !replayActive && !busy && !moveQueued && !overlay && !showInfo && foreground && promotion.isEmpty && connected && phase=="playing" && state.result==nil && state.turn==(solverWhite ? "white":"black") && world.symbols[square]?.isUppercase==solverWhite && (!guidedSolve || guidedMove?.hasPrefix(square)==true)
+        challengeKind != .whosWinning && !accessLocked && !replayActive && !busy && !moveQueued && !overlay && !showInfo && foreground && promotion.isEmpty && connected && phase=="playing" && state.result==nil && state.turn==(solverWhite ? "white":"black") && world.symbols[square]?.isUppercase==solverWhite && (!guidedSolve || guidedMove?.hasPrefix(square)==true)
     }
     private func beginDrag(_ square:String)->Bool {
         guard canPickUp(square) else{return false};world.cancelHintPulse();stopPreparation(keepingTurn:true,source:square);selected=square
@@ -1014,7 +1122,7 @@ struct PositionState:Codable {
     }
     private func queue(_ move:String,dragged:Bool=false) {moveQueued=true;Task{defer{moveQueued=false};await play(move,dragged:dragged)}}
     func choose(_ square:String) {
-        guard challengeKind != .whosWinning,!replayActive,!busy,!moveQueued,!overlay,!showInfo,foreground,promotion.isEmpty,connected,phase=="playing",state.turn==(solverWhite ? "white":"black"),dimensions.position(square) != nil else{return}
+        guard challengeKind != .whosWinning,!accessLocked,!replayActive,!busy,!moveQueued,!overlay,!showInfo,foreground,promotion.isEmpty,connected,phase=="playing",state.turn==(solverWhite ? "white":"black"),dimensions.position(square) != nil else{return}
         if let from=selected {
             let candidates=legalMoves(from:from).filter{$0.hasPrefix(from+square)}
             if candidates.count>1 {promotion=candidates;pauseClock();return}
@@ -1132,7 +1240,7 @@ struct PositionState:Codable {
     /// At every reveal the solver's pieces briefly pulse; deferred while the
     /// first-time instruction card is open (or the app is away) and fired once.
     private func presentSidePulse(delay:Double=0) {
-        guard sidePulsePending,foreground,!showInfo,!replayActive,!overlay,boardRevealed,phase=="playing",puzzle != nil else{return}
+        guard sidePulsePending,foreground,!accessLocked,!showInfo,!replayActive,!overlay,boardRevealed,phase=="playing",puzzle != nil else{return}
         sidePulsePending=false
         world.pulseSide(white:solverWhite,delay:delay)
         if UIAccessibility.isVoiceOverRunning {UIAccessibility.post(notification:.announcement,argument:"Playing as "+CollectionArt.pieceColorName(white:solverWhite,theme:displayedPieces))}
@@ -1216,12 +1324,16 @@ struct PositionState:Codable {
     }
     private func introduce() {
         requiredInstructionType=nil;excludedPuzzleID=nil
-        let key="type-v3:"+instructionType
-        if !(coach.introductions ?? []).contains(key) {
-            pauseClock();firstTypeIntroduction=true
-            boardRevealed=true;showInfo=true;world.settleForInstructions()
-        } else {boardRevealed=true}
+        boardRevealed=true
+        // A locked puzzle keeps its first-time card until it unlocks.
+        if !accessLocked {presentFirstIntroduction()}
         checkpoint()
+        if accessLocked {presentLock()} else {presentTrialEnded()}
+    }
+    private func presentFirstIntroduction() {
+        guard !showInfo,puzzle != nil,!(coach.introductions ?? []).contains("type-v3:"+instructionType) else{return}
+        pauseClock();firstTypeIntroduction=true
+        showInfo=true;world.settleForInstructions()
     }
     func requestInstructions() {
         guard !busy,puzzle != nil else{return}
@@ -1231,7 +1343,7 @@ struct PositionState:Codable {
         guard !busy else{return}
         coach.introductions=(coach.introductions ?? []).union(["type-v3:"+instructionType])
         showInfo=false;checkpoint();boardRevealed=true;resumeClock()
-        presentSidePulse()
+        presentSidePulse();presentTrialEnded()
     }
     private func replaceCurrentPuzzle(instructionType:String?=nil) async {
         pauseClock();busy=true;defer{busy=false;resumeClock()}

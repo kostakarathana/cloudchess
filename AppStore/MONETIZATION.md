@@ -1,5 +1,10 @@
 # CloudChess Unlimited — monetization branch
 
+> **December 7, 2026 (2.2 final): free with Premium.** The paid-app plan below is superseded.
+> Free play is 8 puzzles per rolling hour; the ninth loads locked under the Premium card with a
+> countdown. Premium: Lifetime $28 one-time (free "14-day Trial" non-consumable first) or Monthly
+> $2.99. No ads or deal puzzles. See [docs/PLAY_ON_AND_ADS.md](../docs/PLAY_ON_AND_ADS.md).
+
 > **December 4, 2026 (2.2 revised): paid app.** CloudChess 2.2 costs $7.99 up front and has no
 > in-app purchases, subscriptions, ads or limits. Everything below about quotas, ads, Premium and
 > deal plans is historical. See [docs/PLAY_ON_AND_ADS.md](../docs/PLAY_ON_AND_ADS.md).

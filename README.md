@@ -38,8 +38,9 @@ Collection and other modes are paused; only "Mate in x" and "Improve position in
 x" puzzles are active.
 
 Versions 2.0–2.1 supported free play with rewarded ads through Google's Mobile Ads
-SDK. Version 2.2 is a paid app with no ads, in-app purchases or third-party SDKs; it
-links only Apple frameworks plus the included sources. Run
+SDK. Version 2.2 removes ads and every third-party SDK: free play is 8 puzzles per
+rolling hour, Premium (Lifetime or Monthly) is sold through Apple In-App Purchase,
+and the app links only Apple frameworks plus the included sources. Run
 `python3 scripts/build_store_pages.py` after copying the resource directory to
 regenerate the matching offline notices from the current canonical source.
 

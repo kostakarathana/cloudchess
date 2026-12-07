@@ -8,6 +8,7 @@ import SceneKit
 /// Challenge instructions are the only prose in the play scene.
 struct CloudChessView:View {
     @StateObject private var game=GameModel()
+    @ObservedObject private var subscription=SubscriptionStore.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -29,8 +30,11 @@ struct CloudChessView:View {
     /// Pale ink for the few HUD glyphs drawn directly on the sky; cards and
     /// popups keep the global ink on their white chrome.
     private var hudInk:Color {game.night ? Color(red:0.93,green:0.96,blue:1):ink}
-    private var modalVisible:Bool {settings || showingProfile || showingLegal || game.showInfo || game.showSkip || game.showHint || game.showNoWin || game.showFailure || !game.promotion.isEmpty || game.phase=="error"}
+    private var modalVisible:Bool {game.showSubscription || settings || showingProfile || showingLegal || game.showInfo || game.showSkip || game.showHint || game.showNoWin || game.showFailure || !game.promotion.isEmpty || game.phase=="error"}
     private var sceneryPaused:Bool {modalVisible}
+    /// The ninth puzzle of the hour is on the board but locked: board input,
+    /// its accessibility and the gameplay controls wait for a free slot.
+    private var boardBlocked:Bool {modalVisible || game.accessLocked}
     /// DEBUG tutorial-art captures show only the board (and its material bar).
     private var captureHUD:Double {
         #if DEBUG
@@ -43,13 +47,13 @@ struct CloudChessView:View {
             ZStack {
                 ZStack {
                 CloudAtmosphere(motion:!game.isGenerating && game.motion && !reduceMotion && !game.presentingReward && !sceneryPaused,night:game.night,field:game.world.cloudField).ignoresSafeArea()
-                ChessSceneView(world:game.world,revision:game.revision,concealed:!game.boardRevealed || game.presentingReward,paused:sceneryPaused,inputBlocked:modalVisible || game.replayActive || game.journeyActive)
+                ChessSceneView(world:game.world,revision:game.revision,concealed:!game.boardRevealed || game.presentingReward,paused:sceneryPaused,inputBlocked:boardBlocked || game.replayActive || game.journeyActive)
                     .ignoresSafeArea().opacity(game.boardRevealed && !game.presentingReward ? 1:0)
-                    .accessibilityHidden(modalVisible || !game.boardRevealed || game.showInfo || game.replayActive || game.journeyActive || game.presentingReward).accessibilityIdentifier("chessboard")
+                    .accessibilityHidden(boardBlocked || !game.boardRevealed || game.showInfo || game.replayActive || game.journeyActive || game.presentingReward).accessibilityIdentifier("chessboard")
                 if !game.journeyActive && !game.replayActive {
                 VStack(spacing:0) {
                     HStack {
-                        Button {if game.coach.session?.recorded==true {Task{await game.newGame()}}else{game.showSkip=true}} label:{symbol("forward.end",size:18)}.accessibilityLabel(game.coach.session?.recorded==true ? "Next puzzle":"Skip puzzle").disabled(game.busy || game.puzzle==nil)
+                        Button {if game.coach.session?.recorded==true {Task{await game.newGame()}}else{game.showSkip=true}} label:{symbol("forward.end",size:18)}.accessibilityLabel(game.coach.session?.recorded==true ? "Next puzzle":"Skip puzzle").disabled(game.busy || game.puzzle==nil || game.accessLocked)
                         Spacer()
                         scoreDisplay
                         Spacer()
@@ -89,9 +93,15 @@ struct CloudChessView:View {
                     if game.challengeKind != .whosWinning {
                     // Undo is free and immediate; a hint confirms its reward cost first.
                     HStack(spacing:0) {
-                        control("arrow.counterclockwise","Undo move",disabled:!game.canUndo){Task{await game.undo()}}
-                        control("lightbulb","Hint",disabled:!game.canHint){Task{await game.requestHint()}}
-                    }.padding(.horizontal,12).padding(.vertical,4).background {CloudChromeSurface(puffiness:0.45)}.frame(width:144)
+                        if game.accessLocked {
+                            // The locked puzzle's countdown takes the dock's place: same
+                            // size (so the board never moves), no hidden controls.
+                            Color.clear.frame(maxWidth:.infinity).frame(height:44).accessibilityHidden(true)
+                        } else {
+                            control("arrow.counterclockwise","Undo move",disabled:!game.canUndo){Task{await game.undo()}}
+                            control("lightbulb","Hint",disabled:!game.canHint){Task{await game.requestHint()}}
+                        }
+                    }.padding(.horizontal,12).padding(.vertical,4).background {CloudChromeSurface(puffiness:0.45).opacity(game.accessLocked ? 0:1)}.frame(width:144)
                         .onGeometryChange(for:CGFloat.self,of:{$0.frame(in:.global).minY}){dockTop=$0;updateHUDEdges()}
                         .padding(.bottom,32).opacity(captureHUD)
                     }
@@ -146,6 +156,10 @@ struct CloudChessView:View {
                 if game.showSkip || game.showHint {confirmationPanel.zIndex(15)}
                 if game.showNoWin {noWinPanel.zIndex(15)}
                 if game.showFailure {failurePanel.zIndex(14)}
+                if game.accessLocked && !game.showSubscription && !game.isGenerating && !game.journeyActive && !settings && !showingLegal {lockedControl.zIndex(4)}
+                if game.showSubscription {
+                    UnlimitedPuzzlePanel(store:subscription,reason:game.premiumReason,close:{game.closeSubscription()}).zIndex(20)
+                }
                 }.accessibilityHidden(game.presentingReward).allowsHitTesting(!game.presentingReward)
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--uitesting") {
@@ -159,14 +173,40 @@ struct CloudChessView:View {
         .statusBarHidden(true)
         .task{game.configureMotion(reduced:reduceMotion);game.configureNight(animated:false);await game.start()}
         // Switching between cards remains one overlay transaction and one save.
-        .onChange(of:modalVisible || game.replayActive){_,_ in updateOverlay()}
-        .onChange(of:scenePhase){_,phase in game.setActive(phase == .active);if phase == .background {settings=false;showingProfile=false;showingLegal=false;game.showSkip=false;game.showHint=false;game.showNoWin=false;game.promotion=[];game.didEnterBackground()};if phase != .active {game.world.onCancelDrag?()};if phase == .background,ProfileAnalysisFeature.enabled {Task{await OnDeviceProfiles.shared.pause()}}}
+        .onChange(of:boardBlocked || game.replayActive){_,_ in updateOverlay()}
+        .onChange(of:scenePhase){_,phase in game.setActive(phase == .active);if phase == .active {Task{await subscription.refreshEntitlements()}};if phase == .background {settings=false;showingProfile=false;showingLegal=false;game.showSkip=false;game.showHint=false;game.showNoWin=false;game.promotion=[];game.didEnterBackground()};if phase != .active {game.world.onCancelDrag?()};if phase == .background,ProfileAnalysisFeature.enabled {Task{await OnDeviceProfiles.shared.pause()}}}
         .onChange(of:game.motion){_,_ in game.configureMotion(reduced:reduceMotion)}
+        .onChange(of:subscription.unlimited){_,unlimited in if unlimited {Task{await game.unlockIfAllowed()}}}
         .onChange(of:reduceMotion){_,_ in game.configureMotion(reduced:reduceMotion)}
     }
     private func updateOverlay() {
         game.world.onCancelDrag?()
-        game.setOverlay(modalVisible || game.replayActive)
+        game.setOverlay(boardBlocked || game.replayActive)
+    }
+    /// The locked ninth puzzle: a compact live countdown in the dock's place
+    /// (clear of the night toggle); the puzzle starts by itself at zero, and
+    /// tapping reopens Premium.
+    private var lockedControl:some View {
+        VStack {
+            Spacer()
+            TimelineView(.periodic(from:.now,by:1)) {_ in
+                let left=subscription.nextAvailable.map{$0.timeIntervalSince(subscription.now)}
+                Button {game.showRunOut()} label:{
+                    HStack(spacing:10) {
+                        Image(systemName:left == nil ? "lock.open.fill":"hourglass").font(.system(size:17,weight:.semibold)).accessibilityHidden(true)
+                        if let left {
+                            VStack(alignment:.leading,spacing:0) {
+                                Text("Next free puzzle").font(.caption.weight(.semibold)).opacity(0.8)
+                                Text(CountdownText.string(left)).font(.system(size:20,weight:.bold,design:.rounded)).monospacedDigit()
+                            }
+                        } else {Text("Go Premium").font(.headline)}
+                    }.foregroundStyle(.white).padding(.horizontal,18).frame(minWidth:150,minHeight:52)
+                        .background(Color(rgb:0x192E49),in:RoundedRectangle(cornerRadius:20))
+                }.buttonStyle(CloudPressStyle())
+                    .accessibilityLabel(left.map{"Next free puzzle in "+CountdownText.spoken($0)} ?? "Go Premium")
+                    .accessibilityHint("Opens CloudChess Premium").accessibilityIdentifier("waiting-next-free")
+            }.padding(.bottom,32)
+        }.dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
     private var replayControls:some View {
         VStack {
@@ -238,7 +278,7 @@ struct CloudChessView:View {
                         .frame(width:44,height:44)
                         // A custom button style otherwise hits only the 17pt glyph.
                         .contentShape(Rectangle())
-                }.accessibilityLabel("Challenge information").disabled(game.busy)
+                }.accessibilityLabel("Challenge information").disabled(game.busy || game.accessLocked)
             }
             if game.challengeKind == .tactics,let p=game.puzzle {
                 HStack(spacing:7) {ForEach(0..<p.solverMoves,id:\.self) {i in
@@ -287,6 +327,7 @@ struct CloudChessView:View {
     private var settingsPanel:some View {
         CloudPopup(title:"Settings",symbol:"slider.horizontal.3",dismiss:{settings=false}) {
             VStack(spacing:10) {
+                menuRow(subscription.unlimited ? "Premium":"Go Premium",symbol:"cloud.fill") {settings=false;game.openPremium()}
                 if ProfileAnalysisFeature.enabled {menuRow("Profile analysis",symbol:"person.crop.circle") {settings=false;showingProfile=true}}
                 menuRow("Privacy & support",symbol:"hand.raised") {settings=false;showingLegal=true}
                 Divider().padding(.vertical,4)
