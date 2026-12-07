@@ -1,0 +1,162 @@
+{
+  "identifier": "10AFD60A-DA17-4F82-8977-3EE79B5FB98F",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "28.00",
+      "familyShareable": false,
+      "internalID": "6820353997",
+      "localizations": [
+        {
+          "description": "Unlimited adaptive chess puzzles, forever.",
+          "displayName": "CloudChess Lifetime",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.maroon.CloudChess.lifetime",
+      "referenceName": "CloudChess Lifetime",
+      "type": "NonConsumable"
+    },
+    {
+      "displayPrice": "0.00",
+      "familyShareable": false,
+      "internalID": "6820353998",
+      "localizations": [
+        {
+          "description": "Try unlimited puzzles free for 14 days. No charge.",
+          "displayName": "14-day Trial",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.maroon.CloudChess.trial.14day",
+      "referenceName": "14-day Trial",
+      "type": "NonConsumable"
+    }
+  ],
+  "settings": {
+    "_applicationInternalID": "6820343811",
+    "_developerTeamID": "N3LD45M7N9",
+    "_failTransactionsEnabled": false,
+    "_locale": "en_US",
+    "_storeKitErrors": [],
+    "_storefront": "USA"
+  },
+  "subscriptionGroups": [
+    {
+      "id": "22452898",
+      "localizations": [
+        {
+          "description": "Unlimited chess puzzles",
+          "displayName": "CloudChess Unlimited",
+          "locale": "en_US"
+        }
+      ],
+      "name": "CloudChess Unlimited",
+      "subscriptions": [
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "2.99",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "6820353989",
+          "localizations": [
+            {
+              "description": "Unlimited adaptive chess puzzles, every month.",
+              "displayName": "CloudChess Unlimited",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.maroon.CloudChess.unlimited.monthly",
+          "recurringSubscriptionPeriod": "P1M",
+          "referenceName": "CloudChess Unlimited Monthly",
+          "subscriptionGroupID": "22452898",
+          "type": "RecurringSubscription"
+        },
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "59.99",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "6820353991",
+          "introductoryOffer": {
+            "internalID": "6820353992",
+            "paymentMode": "free",
+            "subscriptionPeriod": "P1M"
+          },
+          "localizations": [
+            {
+              "description": "Unlimited adaptive chess puzzles, all year.",
+              "displayName": "CloudChess Unlimited Yearly",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.maroon.CloudChess.unlimited.annual",
+          "recurringSubscriptionPeriod": "P1Y",
+          "referenceName": "CloudChess Unlimited Annual",
+          "subscriptionGroupID": "22452898",
+          "type": "RecurringSubscription"
+        },
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "7.99",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "6820353993",
+          "introductoryOffer": {
+            "displayPrice": "3.99",
+            "internalID": "6820353994",
+            "numberOfPeriods": 12,
+            "paymentMode": "payAsYouGo",
+            "subscriptionPeriod": "P1M"
+          },
+          "localizations": [
+            {
+              "description": "Unlimited adaptive chess puzzles at the puzzle-deal price.",
+              "displayName": "CloudChess Deal Monthly",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.maroon.CloudChess.deal.monthly",
+          "recurringSubscriptionPeriod": "P1M",
+          "referenceName": "CloudChess Deal Monthly",
+          "subscriptionGroupID": "22452898",
+          "type": "RecurringSubscription"
+        },
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "59.99",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "6820353995",
+          "introductoryOffer": {
+            "displayPrice": "29.99",
+            "internalID": "6820353996",
+            "numberOfPeriods": 1,
+            "paymentMode": "payUpFront",
+            "subscriptionPeriod": "P1Y"
+          },
+          "localizations": [
+            {
+              "description": "Unlimited adaptive chess puzzles at the puzzle-deal price.",
+              "displayName": "CloudChess Deal Yearly",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.maroon.CloudChess.deal.annual",
+          "recurringSubscriptionPeriod": "P1Y",
+          "referenceName": "CloudChess Deal Yearly",
+          "subscriptionGroupID": "22452898",
+          "type": "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}
